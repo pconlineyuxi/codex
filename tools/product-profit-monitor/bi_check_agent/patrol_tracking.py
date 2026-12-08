@@ -14,7 +14,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-from bi_check_agent import cost_provenance, core, lifecycle_patrol, service, patrol_policy, outbound_evidence
+from bi_check_agent import cost_provenance, core, lifecycle_patrol, service, patrol_policy, outbound_evidence, patrol_reminders
 from bi_check_agent.rule_catalog import RULES
 
 ZONE = ZoneInfo('America/New_York')
@@ -22,7 +22,7 @@ HIGH_RULES = set(patrol_policy.POLICY['high_rules'])
 LABELS = {**service.RULE_LABELS, 'outbound_match':'出库关联待核对', 'source_integrity':'来源完整性待核查'}
 STATE_LABELS = {'open':'仍命中', 'clear':'本次已不再命中', 'unknown':'复查无法确认',
                 'exempt':'业务例外，不适用', 'deferred':'长期未履约待核对'}
-REASON_LABELS = {'new':'首次发现', 'changed':'状态变化', 'reopened':'再次命中', 'reminder':'持续未解决', 'check_changed':'检查状态变化'}
+REASON_LABELS = {'new':'首次发现', 'changed':'状态变化', 'reopened':'再次命中', 'reminder':'持续未解决', 'check_changed':'检查状态变化', 'restored':'已恢复提醒'}
 EVIDENCE_LABELS = {'legacy_group_hit':'原分组仍命中','legacy_group_no_longer_hit':'原分组本次不再命中',
                    'legacy_group_unverified':'原分组证据不足','source_incomplete':'来源完整性未确认',
                    'source_available':'来源现可读取','duplicate_source':'金额来源重复','missing_source':'缺少金额来源',
@@ -180,13 +180,17 @@ def import_reports(state, mode_dir, day, days):
     return {'window_start':str(start),'window_end':str(day),'unavailable_report_days':missing,'unreadable_reports':damaged}
 
 
+def _legacy_matches(case, row):
+    return (row['cohort']==case['cohort'] and row['rule']==case['rule'] and
+            (case['rule']=='outbound_match' or all(row.get(k)==case.get(k) for k in ('market_place','store','sku'))))
+
+
 def _legacy_observation(case, snapshot):
     rows = [r for r in snapshot['observations'] if r['cohort']==case['cohort']]
     if case['rule']=='source_integrity':
         uncertain = [r for r in rows if r['state']=='unknown' and r['reason']!='excluded_fixed_filter']
         return {**case,'state':'unknown' if uncertain or not rows else 'clear','reason':'source_incomplete' if uncertain or not rows else 'source_available'}
-    selected = [r for r in rows if r['rule']==case['rule'] and (case['rule']=='outbound_match' or
-                all(r.get(k)==case.get(k) for k in ('market_place','store','sku')))]
+    selected = [r for r in rows if _legacy_matches(case,r)]
     # A missing amount row may have no SKU. It must block a legacy group clear.
     incomplete = any(r['state']=='unknown' for r in rows if r['rule']==case['rule'])
     # Legacy reports cannot tell whether a newly ambiguous shipment was the
@@ -212,6 +216,8 @@ def _legacy_observation(case, snapshot):
 
 def _update(case, observation, now):
     prior = case['state']
+    if 'legacy_member_keys' in observation:
+        case['legacy_member_keys'] = observation['legacy_member_keys']
     prior_evidence = (case.get('cost_review') or {}).get('code')
     if 'cost_review' not in observation:
         case.pop('cost_review',None)  # Do not show stale gift proof after a failed read.
@@ -246,33 +252,43 @@ def _due(case, now):
     return (today-since).days >= interval and (last is None or (today-last).days>=interval)
 
 
-def _public(case, now, reason=None):
+def public_case(case_id, case, now, reason=None):
     # Business order numbers are authorized; raw database IDs remain private.
-    return {**{k:case.get(k) for k in ('event_day','cohort','market_place','store','sku','rule','state','reason','count','priority','identity_kind','first_seen_at','last_checked_at','last_notified_at','order_numbers','order_reference_basis','actual_ir','cost_review','association_basis')},
+    return {'case_id':case_id, **{k:case.get(k) for k in ('event_day','cohort','market_place','store','sku','rule','state','reason','count','priority','identity_kind','first_seen_at','last_checked_at','last_notified_at','order_numbers','order_reference_basis','actual_ir','cost_review','association_basis')},
             'age_days':max(0,(now.astimezone(ZONE).date()-datetime.fromisoformat(case['open_since_at']).astimezone(ZONE).date()).days),
             'notification_reason':reason}
 
 
-def reconcile(state, snapshot, now, changes, case_keys=None):
+def reconcile(state, snapshot, now, changes, case_keys=None, decisions=None):
+    decisions = decisions or {}
     day = snapshot['event_day']
     existing = {k:v for k,v in state['cases'].items() if v['event_day']==day and (case_keys is None or k in case_keys)}
     by_key = {identity(r):r for r in snapshot['observations']}
-    legacy = [c for c in existing.values() if c['identity_kind']=='legacy_group']
+    legacy = {key:case for key,case in existing.items() if case['identity_kind']=='legacy_group'}
+    frozen_members = {key:set(json.loads(decisions[key]['member_keys'])) for key in legacy
+                      if key in decisions and decisions[key]['ignored']}
     for key, case in existing.items():
-        observation = _legacy_observation(case,snapshot) if case['identity_kind']=='legacy_group' else by_key.get(key)
+        if key in legacy:
+            observation = _legacy_observation(case,snapshot)
+            observation['legacy_member_keys'] = [k for k,row in by_key.items()
+                if k not in state['cases'] and _legacy_matches(case,row)
+                and row['state'] not in {'clear','exempt'} and row['reason'] not in {'excluded_fixed_filter','not_yet_due'}]
+        else:
+            observation = by_key.get(key)
         if observation is None: observation = {'state':'unknown','reason':'record_or_rule_not_available'}
         change = _update(case,observation,now)
         if change: changes[key] = change
     for key, row in by_key.items():
         if key in state['cases'] or row['state'] in {'clear','exempt'} or row['reason'] in {'excluded_fixed_filter','not_yet_due'}: continue
-        covered = any(c['cohort']==row['cohort'] and c['rule']==row['rule'] and
-                      (c['rule']=='outbound_match' or all(c.get(k)==row.get(k) for k in ('market_place','store','sku'))) for c in legacy)
+        covered = any(_legacy_matches(case,row) and (group not in frozen_members or key in frozen_members[group])
+                      for group,case in legacy.items())
         if covered: continue
         state['cases'][key] = _new_case(row,now.isoformat())
         changes[key] = 'new'
 
 
-def review_history(report, state, mode_dir, snapshots, now, days=None, review_fn=None, progress=None):
+def review_history(report, state, mode_dir, snapshots, now, days=None, review_fn=None, progress=None,
+                   *, deliver=True):
     if now.tzinfo is None: raise ValueError('复查时间必须带时区')
     days = patrol_policy.POLICY['history_days'] if days is None else days
     day = date.fromisoformat(report['window']['start'])
@@ -308,16 +324,42 @@ def review_history(report, state, mode_dir, snapshots, now, days=None, review_fn
                     if change: changes[identity(case)] = change
                 continue
         if snapshot.get('cost_provenance_incomplete'): evidence_incomplete_days.append(event_day)
-        reconcile(state,snapshot,now,changes,case_keys={identity(c) for c in cases})
+        reconcile(state,snapshot,now,changes,case_keys={identity(c) for c in cases},
+                  decisions=patrol_reminders.decisions(mode_dir))
         checked.append(event_day)
         if progress: progress(event_day,'checked')
+    decisions = patrol_reminders.decisions(mode_dir)
+    ignored = {key for key,action in decisions.items() if action['ignored']}
     notifications = []
+    assessed_days = set(checked) | set(failures)
     for key, case in state['cases'].items():
+        action = decisions.get(key)
+        if key in ignored:
+            case.pop('pending_reminder',None)
+            continue
+        previous = case.get('pending_reminder',{})
+        action_seq = action['seq'] if action else None
         reason = changes.get(key)
-        if not reason and case['event_day'] in by_day and _due(case,now): reason = 'reminder'
-        if reason:
+        if action and action_seq != case.get('reminder_action_seq') and case['event_day'] in assessed_days:
+            case['reminder_action_seq'] = action_seq
+            if not reason and case['state'] in {'open','unknown','deferred'}:
+                reason = 'restored'
+        if not reason and previous.get('reminder_action_seq') == action_seq:
+            reason = previous.get('notification_reason')
+        if not reason and case['event_day'] in by_day and _due(case,now):
+            reason = 'reminder'
+        if not reason:
+            case.pop('pending_reminder',None)
+            continue
+        if deliver:
             case['last_notified_at'] = now.isoformat()
-            notifications.append(_public(case,now,reason))
+        item = public_case(key,case,now,reason)
+        item['reminder_action_seq'] = action_seq
+        if deliver:
+            case.pop('pending_reminder',None)
+        else:
+            case['pending_reminder'] = {'notification_reason':reason, 'reminder_action_seq':action_seq}
+        notifications.append(item)
     health = {'main_query':'ok' if report['query_succeeded'] else 'failed',
               'lifecycle':('unavailable' if not report.get('lifecycle_review') else ('failed' if report['lifecycle_review']['status']=='failed' else 'ok')),
               'supplementary':(report.get('diagnostics') or {}).get('source_status','unavailable'),
@@ -325,14 +367,20 @@ def review_history(report, state, mode_dir, snapshots, now, days=None, review_fn
               'history':'failed' if failures or coverage['unreadable_reports'] else 'ok'}
     health_changes = {k:{'previous':state['health'].get(k),'current':v} for k,v in health.items()
                       if state['health'].get(k)!=v and (k in state['health'] or v in {'failed','unavailable','incomplete'})}
+    pending_health = state.pop('pending_health',{})
+    for key, change in health_changes.items():
+        pending_health[key] = {'previous':pending_health.get(key,change)['previous'], 'current':change['current']}
+    if not deliver:
+        state['pending_health'] = pending_health
     state['health'] = health
-    active = [c for c in state['cases'].values() if c['state'] not in {'clear','exempt'}]
-    history = {**coverage,'status':'partial_assessment' if failures or evidence_incomplete_days or coverage['unreadable_reports'] or any(c['state']=='unknown' for c in active) else 'reviewed',
+    active = {key:c for key,c in state['cases'].items() if c['state'] not in {'clear','exempt'}}
+    history = {**coverage,'status':'partial_assessment' if failures or evidence_incomplete_days or coverage['unreadable_reports'] or any(c['state']=='unknown' for c in active.values()) else 'reviewed',
                'checked_event_days':checked,'failed_event_days':failures,'cost_evidence_incomplete_days':evidence_incomplete_days,'tracked_rule_items':len(state['cases']),
                'active_rule_items':len(active),'state_counts':dict(Counter(c['state'] for c in state['cases'].values())),
-               'items':[_public(c,now) for c in active], 'notifications':notifications,
+               'items':[public_case(key,c,now) for key,c in active.items() if key not in ignored],
+               'ignored_active_items':len(active.keys() & ignored), 'notifications':notifications,
                'note':'按稳定标识复查；旧报告仅能按原日期与原分组回查，明确标为 legacy_group。超过 14 天仍未解决的条目继续保留。条目数是规则项，跨规则不可相加当订单数。本次不再命中不是正式异常恢复。'}
-    notification = {'should_notify':bool(notifications or health_changes),'items':notifications,'health_changes':health_changes,
+    notification = {'should_notify':bool(notifications or pending_health),'items':notifications,'health_changes':pending_health,
                     'policy':{k:patrol_policy.POLICY[k] for k in ('version','high_interval_days','normal_interval_days','stale_unfulfilled_days')}}
     notification['policy']['lookback_days'] = days
     state['last_run_at'] = now.isoformat()

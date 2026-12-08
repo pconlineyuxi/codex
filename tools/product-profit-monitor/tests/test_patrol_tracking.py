@@ -235,7 +235,7 @@ def test_state_persists_reminder_clock_across_restart(tmp_path):
 
 def test_cli_archives_public_report_and_private_state_and_second_run_quiet(tmp_path,monkeypatch,capsys):
     original=patrol.build_report
-    def build(day,rules,mode,tracking_sink=None):
+    def build(day,rules,mode,tracking_sink=None,now=None):
         def lifecycle_stub(day,rules):
             tracking_sink(snapshot(observation()))
             return {'status':'failed','note':'fixture'}

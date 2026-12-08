@@ -74,7 +74,6 @@ def diagnostic_results(evidence,namespace):
 
 
 def manual_scan(store, mode):
-    st.markdown('**手动巡查**')
     saved=[p for p in store.plans() if p.get('mode')==('live' if mode=='live_test' else mode)]
     choices={p['id']:p for p in saved}
     selected=st.selectbox('手动巡查计划',['临时检查']+list(choices),format_func=lambda x:choices[x]['name'] if x in choices else x)
@@ -119,7 +118,12 @@ def manual_scan(store, mode):
         record=cached[1]
         st.caption(f"检查范围 {record['evidence']['start']} — {record['evidence']['end']} · {record['evidence']['row_count']} 条来源记录")
         frame=pd.DataFrame(record['summary'])
-        if frame.empty: st.info('所选规则未命中；数据完整性仍以查询凭据为准。')
+        if reason := record['evidence'].get('ad_scope_limit'):
+            st.info(reason+' 本次未执行广告及含广告利润规则。')
+        if not record['evidence']['row_count']: st.info('此范围没有查到符合筛选条件的记录。')
+        elif set(record['evidence']['query']['anomaly_rules'])==set(record['evidence'].get('not_applicable_rules',[])):
+            st.info('本次所选规则均不适用。')
+        elif frame.empty: st.info('本次没有命中已执行的规则。')
         else:
             st.caption('规则候选汇总：是否需要处理，请结合下方适用条件与原因核查。')
             st.dataframe(frame,width='stretch',hide_index=True)
@@ -169,7 +173,7 @@ def scan_questions(record,mode,signature,namespace='manual_scan',title='就本�
 
 
 def overview(store, mode):
-    st.subheader('巡查概览')
+    st.subheader('计划巡查记录')
     st.caption('上方统计为计划巡查；下方手动巡查独立保存，可在本页继续提问。手动记录不计入计划异常历史。')
     st.caption('先确认检查是否完成，再看异常。没有检查记录不等于没有问题。')
     runs=[r for r in store.runs() if r.get('mode')==mode]
@@ -264,14 +268,25 @@ def business_filters(mode,start,end,parsed,namespace="query",windows=None):
 def queries(mode):
     st.subheader('业务问题定位')
     st.write('描述问题，核对范围，再用同一套规则查看证据。')
+    if 'question' not in st.session_state:
+        st.session_state['question']=st.session_state.get('query_question_buffer','')
     text=st.text_area('业务问题',placeholder='查昨天 SKU DEMO-COST 的产品成本缺失数据',key='question')
-    if st.button('解析为查询草稿'):
+    st.session_state['query_question_buffer']=text
+    question = text.strip()
+    draft_key = ('parsed_query_text', question, mode)
+    if st.button('解析为查询草稿') and question:
         try:
-            parsed=parse_business_description(text)
-            st.session_state['parsed_query']=parsed
+            parsed=parse_business_description(question)
+            st.session_state['parsed_query']=(draft_key,parsed)
             remember_ai_outcome(parsed.get('ai_status'), parsed.get('ai_error_code'))
         except Exception as exc:_err(exc)
-    parsed=st.session_state.get('parsed_query',{})
+    cached_draft=st.session_state.get('parsed_query')
+    parsed=cached_draft[1] if isinstance(cached_draft,tuple) and cached_draft[0]==draft_key else {}
+    if question and not parsed:
+        st.info('业务问题已更新，请先解析为查询草稿。也可清空问题后手动设置查询条件。')
+    import hashlib
+    form_id=mode+hashlib.sha256(question.encode()).hexdigest()[:12]+hashlib.sha256(
+        json.dumps(parsed,sort_keys=True,default=str).encode()).hexdigest()[:12]
     if parsed:
         if parsed.get('ai_status') in {'failed','not_configured'}:
             for warning in parsed.get('warnings',[]):
@@ -283,14 +298,24 @@ def queries(mode):
         try:return date.fromisoformat(parsed.get(name,''))
         except (ValueError,TypeError):return fallback
     c1,c2=st.columns(2)
-    start=c1.date_input('开始日期',value=parsed_date('start_date',_now()-timedelta(days=1 if mode=='live_test' else 7)))
-    end=c2.date_input('结束日期（不包含）',value=parsed_date('end_date',_now()))
-    filters=business_filters(mode,start,end,parsed)
-    dims=st.multiselect('汇总维度',['main_ir','ir','sku','marketplace','store','day','week','month'],default=parsed.get('aggregation_dimensions') or ['marketplace','store','sku'])
+    start=c1.date_input('开始日期',value=parsed_date('start_date',_now()-timedelta(days=1 if mode=='live_test' else 7)),key='query_start_'+form_id)
+    end=c2.date_input('结束日期（不包含）',value=parsed_date('end_date',_now()),key='query_end_'+form_id)
+    filters=business_filters(mode,start,end,parsed,namespace='query_'+form_id)
+    dims=st.multiselect('汇总维度',['main_ir','ir','sku','marketplace','store','day','week','month'],default=parsed.get('aggregation_dimensions') or ['marketplace','store','sku'],key='query_dims_'+form_id)
     if not dims: st.warning('汇总维度不能为空，请至少选择一个汇总维度。')
-    rules=st.multiselect('检查规则（留空只查询）',list(RULE_LABELS),default=parsed.get('anomaly_rules',[]),format_func=RULE_LABELS.get)
+    rules=st.multiselect('检查规则（留空只查询）',list(RULE_LABELS),default=parsed.get('anomaly_rules',[]),format_func=RULE_LABELS.get,key='query_rules_'+form_id)
     unresolved=parsed.get('unresolved_terms',[]) or parsed.get('unsupported_filters',{})
-    accepted=st.checkbox('我已核对未识别内容，并确认以下范围完整表达本次问题',value=False) if unresolved else True
+    if parsed:
+        st.caption(f"本次范围 · {start} 至 {end}（结束日期不包含） · {len(rules)} 条规则 · "
+                   + ('平台已筛选' if filters.get('marketplace') else '全部平台') + ' / '
+                   + ('店铺已筛选' if filters.get('store') else '全部店铺'))
+    scope_key=hashlib.sha256(json.dumps([str(start),str(end),dims,rules,filters],
+        sort_keys=True,default=str).encode()).hexdigest()[:12]
+    confirm = bool(parsed and (unresolved or parsed.get('missing_required_fields')
+        or parsed.get('ai_status') in {'failed','not_configured'} or not rules
+        or not filters.get('marketplace') and not filters.get('store')))
+    accepted=st.checkbox('我已核对查询日期、业务范围和检查规则',key='query_confirm_'+form_id+scope_key) if confirm else True
+    accepted=accepted and (not question or bool(parsed))
     if st.button('执行查询与检查',type='primary',disabled=not accepted or not dims):
         try:
             request=AnomalyQueryRequest(start_date=start,end_date=end,aggregation_dimensions=dims,anomaly_rules=rules,**filters)
@@ -299,6 +324,7 @@ def queries(mode):
                 result=query(request,mode,progress=lambda done,total:progress.progress(done/total,text=f'已读取 {done}/{total} 天'))
                 progress.empty()
             st.session_state['result']=(mode,result)
+            st.session_state['query_result_scope']=(form_id,scope_key)
             st.session_state['query_scan_failed']=False
         except Exception as exc:
             st.session_state['query_scan_failed']=True
@@ -307,13 +333,22 @@ def queries(mode):
     if cached and cached[0]==mode:
         result=cached[1]
         st.divider()
-        st.markdown('**上次成功的查询结果**' if st.session_state.get('query_scan_failed') else '**查询结果**')
+        is_prior = st.session_state.get('query_scan_failed') or st.session_state.get('query_result_scope') != (form_id,scope_key)
+        st.markdown('**上次成功的查询结果**' if is_prior else '**查询结果**')
         st.caption(f"实际范围 {result['evidence']['start']} — {result['evidence']['end']} · {result['evidence']['row_count']} 条来源记录 · {result['evidence']['currency']}")
         st.dataframe(result['aggregate'],width='stretch',hide_index=True)
         _csv('下载聚合结果',result['aggregate'],'profit-summary.csv')
         if result['evidence'].get('unknown_rule_inputs'):
             st.warning('部分规则所需字段缺失，本次不能确认这些规则通过。请查看查询凭据中的 unknown_rule_inputs。')
-        if result['anomalies'].empty:st.info('未命中所选规则；未选规则或无数据时不代表数据正确。')
+        if reason := result['evidence'].get('ad_scope_limit'):
+            st.info(reason+' 广告费及含广告利润显示为空。')
+        if skipped := result['evidence'].get('not_applicable_rules'):
+            st.caption('本次不适用的规则 · '+'、'.join(RULE_LABELS[r] for r in skipped))
+        if not result['evidence']['row_count']: st.info('此范围没有查到符合筛选条件的记录。')
+        elif not result['evidence']['query']['anomaly_rules']: st.info('本次只查询数据。')
+        elif set(result['evidence']['query']['anomaly_rules'])==set(result['evidence'].get('not_applicable_rules',[])):
+            st.info('本次所选规则均不适用。')
+        elif result['anomalies'].empty: st.info('本次没有命中已执行的规则。')
         else:
             st.markdown('**规则候选汇总**')
             summary=summarize_findings(result['anomalies'],result['evidence']['query']['aggregation_dimensions'])
@@ -338,7 +373,7 @@ def queries(mode):
             st.session_state['query_scan_chat']=[]
         try:
             desired=AnomalyQueryRequest(start_date=start,end_date=end,aggregation_dimensions=dims,anomaly_rules=rules,**filters)
-            desired_signature=json.dumps(desired.model_dump(mode='json'),sort_keys=True) if accepted else 'unconfirmed'
+            desired_signature=json.dumps(desired.model_dump(mode='json'),sort_keys=True) if accepted and not is_prior else 'unconfirmed'
         except ValueError: desired_signature='invalid'
         scan_questions(record,mode,desired_signature,namespace='query_scan',title='就本次查询与检查继续提问')
     else:
@@ -357,19 +392,23 @@ def history(store,mode):
         st.info('当前模式暂无异常记录。请先运行巡查。');return
     ids=[i['id'] for i in items];by={i['id']:i for i in items}
     desired=st.query_params.get('incident')
-    selected=st.selectbox('选择异常',ids,index=ids.index(desired) if desired in ids else 0,
+    if desired and desired not in by:
+        st.warning('此旧版异常链接不属于当前数据模式。')
+        return
+    selected=st.selectbox('选择异常',ids,index=ids.index(desired) if desired else 0,
         format_func=lambda x:f"{RULE_LABELS.get(by[x]['rule'],by[x]['rule'])} · {by[x]['object']} · {by[x]['window_start']}")
     detail=without_order_samples(store.incident(selected))
     st.write('状态：'+('待核查' if detail['status']=='open' else '已恢复'))
     st.json(detail.get('evidence',{}))
-    diagnostic_results(detail.get('evidence',{}).get('query_evidence',{}),'history')
     st.markdown('**检查历史**');st.json(detail.get('history',[]))
     st.download_button('下载异常凭据',json.dumps(detail,ensure_ascii=False,indent=2,default=str),'incident.json','application/json')
 
 
-def plans(store,mode):
+def plans(store,mode,*,read_only=False):
     st.subheader('巡查计划')
-    st.caption('每日在纽约时区的指定时间后执行；本地电脑休眠或后台停止时不会运行。真实模式默认影子运行。')
+    st.caption('自定义计划独立于每日巡检，只在后台 worker 运行时执行。团队每日巡检及提醒请在巡查概览处理。')
+    if read_only:
+        st.info('当前模式可查看正式计划。请切换到正式巡查数据模式管理已配置的计划。')
     plans=[p for p in store.plans() if p.get('mode')==mode]
     choice=st.selectbox('编辑计划',['新建计划']+[p['id'] for p in plans])
     current=next((p for p in plans if p['id']==choice),{})
@@ -381,10 +420,10 @@ def plans(store,mode):
     rules=st.multiselect('启用规则',list(RULE_LABELS),default=current.get('rules',['missing_product_cost','shipping_cost_ratio_high','ad_spend_without_sales']),format_func=RULE_LABELS.get,key=choice+'rules')
     filters=st.text_area('业务范围 JSON',json.dumps(current.get('filters',{}),ensure_ascii=False,indent=2),key=choice+'filters',help='例：{"marketplace":["Amazon"],"store":["Store A"]}；空对象检查全部范围。')
     worsening_text=st.text_area('恶化增量 JSON（空对象表示不启用恶化通知）',json.dumps(current.get('worsening_deltas',{}),ensure_ascii=False),key=choice+'worsening',help='例如 {"shipping_cost_ratio_high":0.1}：运费占比比上次通知增加 10 个百分点才升级。')
-    enabled=st.checkbox('启用后台巡查',value=current.get('enabled',True),key=choice+'enabled')
+    enabled=st.checkbox('启用后台巡查',value=current.get('enabled',False),key=choice+'enabled',disabled=read_only)
     shadow=st.checkbox('影子运行：只保存结果，不发送飞书',value=current.get('shadow',True),disabled=mode=='demo',key=choice+'shadow')
     confirmed=st.checkbox('已用真实异常与正常样本核对这些规则',value=current.get('rules_confirmed',False),disabled=mode=='demo',key=choice+'confirm')
-    if st.button('保存计划',type='primary'):
+    if st.button('保存计划',type='primary',disabled=read_only):
         try:
             f=json.loads(filters)
             if not isinstance(f,dict):raise ValueError('业务范围必须为 JSON 对象')
@@ -403,10 +442,11 @@ def plans(store,mode):
         except Exception as exc:_err(exc)
     if current:
         st.caption('此操作更新计划异常状态；如需检查后继续问 AI，请到巡查概览选择该计划进行手动巡查。')
-        if st.button('执行计划检查（写入异常历史）'):
+        if st.button('执行计划检查（写入异常历史）',disabled=read_only):
             result=store.run(current,str(_now()-timedelta(days=1)),str(_now()),evaluate_plan)
             if result['status']=='succeeded':st.success('检查完成，请到异常历史查看证据。')
-            else:st.error(result.get('error','检查未完成'))
+            elif result['status']=='partial_assessment':st.warning('部分证据未取得，已保留相关异常及已核实的发现。')
+            else:st.error(result.get('error') or '检查未完成')
     with st.expander('通知队列与配置要求'):
         st.write('飞书只发送给已确认的 Yuxi 接收人。应用凭证通过 .env 配置；演示和影子运行不发送。')
         items=[x for x in store.outbox() if x.get('mode')==mode or x.get('plan',{}).get('mode')==mode]
@@ -436,7 +476,7 @@ def main():
         st.caption('数据巡查与问题定位')
         mode=st.selectbox('数据模式',['demo','live_test','live'],index={'demo':0,'live_test':1,'live':2}.get(st.query_params.get('mode','demo'),0),format_func=lambda x:{'demo':'演示数据','live_test':'真实数据测试（只读）','live':'正式巡查数据（只读）'}[x])
         sections=['巡查概览','业务问题定位','利润变化分析','异常历史','巡查计划']
-        page=st.radio('工作区',sections,index=3 if st.query_params.get('incident') else (2 if st.query_params.get('page')=='profit' else (1 if mode=='live_test' else 0)))
+        page=st.radio('工作区',sections,index=3 if st.query_params.get('incident') else (2 if st.query_params.get('page')=='profit' else (1 if mode=='live_test' and st.query_params.get('page')!='daily' else 0)))
         st.divider();st.caption('纽约时间 · 本地开发版')
         st.caption('演示与真实数据分别记录。所有异常都需要证据，不自动修复数据。')
         st.link_button('GitHub 项目','https://github.com/pconlineyuxi/codex')
@@ -449,15 +489,38 @@ def main():
     ai_notice=st.empty()
     store=MonitorStore(os.getenv('PROFIT_STATE_DB','.runtime/monitor.sqlite3'))
     monitor_mode='live' if mode=='live_test' else mode
+    if mode!='demo' and os.getenv('PROFIT_PATROL_SHARED')=='yes':
+        from bi_check_agent.patrol_ui import shared_account
+        if not st.user.is_logged_in:
+            st.info('请登录后查看真实巡检数据。')
+            if st.button('登录'):
+                st.login()
+            return
+        if not shared_account('read'):
+            st.warning('当前账号没有真实巡检数据访问权限。')
+            return
     if mode=='live_test' and page not in {'业务问题定位','利润变化分析'}:
         st.info('这里展示真实巡查记录和计划。手动测试查询可直接使用；正式巡查执行前仍需确认数据刷新、币种和时区。')
     if page=='巡查概览':
-        overview(store,monitor_mode)
-        manual_scan(store,mode)
+        from bi_check_agent.patrol_ui import render
+        if mode=='demo' and st.query_params.get('page')!='daily':
+            overview(store,monitor_mode)
+        render(mode)
+        with st.expander('按筛选条件临时检查'):
+            manual_scan(store,mode)
+        if mode!='demo':
+            with st.expander('查看旧版自定义计划的运行记录'):
+                overview(store,monitor_mode)
     elif page=='业务问题定位':queries(mode)
     elif page=='利润变化分析':
         from bi_check_agent.profit_ui import render
         render(mode,business_filters,_csv,_err)
-    elif page=='异常历史':history(store,monitor_mode)
-    else:plans(store,monitor_mode)
+    elif page=='异常历史':
+        from bi_check_agent.patrol_ui import render
+        render(mode,history_only=True)
+        with st.expander('旧版计划异常历史',expanded=bool(st.query_params.get('incident'))):
+            history(store,monitor_mode)
+    else:
+        from bi_check_agent.patrol_ui import operator
+        plans(store,monitor_mode,read_only=mode=='live_test' or operator(mode) is None)
     render_ai_notice(ai_notice)

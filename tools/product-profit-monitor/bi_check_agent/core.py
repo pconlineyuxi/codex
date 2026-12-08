@@ -52,6 +52,14 @@ FIXED_EXCLUDED_MAIN_IR = ('SHIPPING FEE', 'SHIPMENT DISCOUNT', 'GIFT WRAPPER FEE
 FIXED_MAIN_IR_SQL = "main_ir NOT IN ('SHIPPING FEE', 'SHIPMENT DISCOUNT', 'GIFT WRAPPER FEE', 'PROMOTION DISCOUNT')"
 
 
+def ad_scope_limit(req: AnomalyQueryRequest) -> str | None:
+    if req.order_id or req.has_product_cost or req.has_sale_price:
+        return '广告按 SKU／店铺／平台／日期记录，无法归属到所选订单、成本状态或售价状态。'
+    if 'ir' in req.aggregation_dimensions or req.ir or req.ir_exclude:
+        return '广告无法归属到组件 IR，无法按当前 IR 筛选或汇总。'
+    return None
+
+
 def build_where_clause(req: AnomalyQueryRequest) -> tuple[str, dict[str, Any], list[str], list[str]]:
     if any(req.unsupported_filters.values()):
         raise ValueError("包含不支持的筛选字段，请修正查询范围")
@@ -65,7 +73,9 @@ def build_where_clause(req: AnomalyQueryRequest) -> tuple[str, dict[str, Any], l
     base_clauses.append(FIXED_MAIN_IR_SQL)
     order_clauses = ["type = 'order'"]
     ads_clauses = ["type = 'ad_daily'"]
-    applied = ["date_order 左闭右开", "type = order + ad_daily", "order/ad_daily 使用相同业务 filter"]
+    ads_supported = ad_scope_limit(req) is None
+    applied = ["date_order 左闭右开"]
+    applied.extend(["type = order + ad_daily", "order/ad_daily 使用相同业务 filter"] if ads_supported else ["type = order"])
     applied.append("固定排除：" + FIXED_MAIN_IR_SQL)
     skipped: list[str] = []
     req_dict = req.model_dump()
@@ -107,7 +117,10 @@ def build_where_clause(req: AnomalyQueryRequest) -> tuple[str, dict[str, Any], l
         if value:
             skipped.append(f"{name}: unsupported field mapping")
     where_clause = "\n  AND ".join(base_clauses)
-    where_clause += "\n  AND (\n    (" + "\n      AND ".join(order_clauses) + ")\n    OR\n    (" + "\n      AND ".join(ads_clauses) + ")\n  )"
+    scoped = ["(" + "\n      AND ".join(order_clauses) + ")"]
+    if ads_supported:
+        scoped.append("(" + "\n      AND ".join(ads_clauses) + ")")
+    where_clause += "\n  AND (\n    " + "\n    OR\n    ".join(scoped) + "\n  )"
     return where_clause, params, applied, skipped
 
 

@@ -30,7 +30,9 @@ def source(**changes):
     row=rows().iloc[0].to_dict()
     row.update(order_line_id=1,source_cost=0.,source_sales=row['sales'],raw_cost=0.,
         last_scan_at='2026-10-20 16:00:00',line_matches=1,created_at='2026-10-20 12:00:00',
-        order_state='sale',walmart_status=None,result_matches=1,result_cost=0.,result_sales=row['sales'])
+        order_state='sale',walmart_status=None,result_matches=1,result_cost=0.,result_sales=row['sales'],
+        source_units=row['units'],result_units=row['units'],result_hardware_cost=0.,source_hardware_cost=0.,
+        result_removed_hardware=0.,source_removed_hardware=0.)
     row.update(changes)
     return row
 
@@ -97,7 +99,8 @@ def test_service_codex_and_worker_use_identical_assessment(monkeypatch):
     evaluated=service.evaluate_plan({'mode':'demo','rules':request().anomaly_rules},'2026-10-20','2026-10-21')
     assert evaluated['findings']
     for finding in evaluated['findings']:
-        assert finding['evidence']['assessment']['reason_code']=='raw_cost_missing'
+        assert finding['evidence']['assessment']['reason_code']==(
+            'raw_cost_missing' if finding['rule']=='missing_product_cost' else 'cost_still_non_positive')
 
 
 def test_waiting_records_do_not_create_formal_findings(monkeypatch):
@@ -249,3 +252,48 @@ def test_manual_diagnostic_review_saves_and_keeps_chat(tmp_path,monkeypatch):
     assert not app.exception and not app.error
     assert MonitorStore(state).reviews('demo')[0]['label']=='normal'
     assert not app.chat_input[0].disabled
+
+
+def test_sales_quantity_change_and_missing_operand_cannot_confirm_source_still_hits():
+    row = rows().iloc[0].to_dict()
+    row['sales'] = 0.
+    matching = source(source_sales=0.,result_sales=0.,source_units=row['units'],result_units=row['units'])
+    different_input = d.assess('zero_sales_with_units',row,{**matching,'source_units':0.},NOW)
+    assert different_input['reason_code']=='source_result_mismatch'
+    different_result = d.assess('zero_sales_with_units',row,{**matching,'result_units':0.},NOW)
+    assert different_result['reason_code']=='snapshot_changed'
+    unknown = d.assess('zero_sales_with_units',row,{**matching,'source_units':None},NOW)
+    assert unknown['assessment']=='unknown'
+
+
+def test_cost_source_survives_failed_sales_probe():
+    frame = rows().copy()
+    frame['sales'] = 0.
+    req = request().model_copy(update={'anomaly_rules':['missing_product_cost','zero_sales_with_units']})
+    def query(sql, _):
+        if 'bi.ba_profit_order_line_info p' in sql:
+            raise RuntimeError('disconnected')
+        return pd.DataFrame([source(raw_cost=None)])
+    result = d.build(frame,core.detect_anomalies(frame,req.anomaly_rules),req,'live_test',query,NOW)
+    assert result['source_status']=='failed' and result['failed_cohorts']==['sales']
+    assert {i['rule']:i['reason_code'] for i in result['assessments']}=={
+        'missing_product_cost':'raw_cost_missing','zero_sales_with_units':'source_unavailable'}
+
+
+def test_partial_plan_still_surfaces_verified_findings_but_does_not_recover_exceptions(tmp_path):
+    store = MonitorStore(tmp_path/'plan')
+    plan = store.save_plan({'mode':'demo','rules':['zero_sales_with_units','negative_sales','missing_product_cost']})
+    start, end = '2026-10-20', '2026-10-21'
+    def finding(rule, obj):
+        return {'key':obj,'rule':rule,'object':obj,'value':1,'evidence':{'object_key':obj}}
+    previous = [finding('zero_sales_with_units','sample'),finding('negative_sales','other')]
+    store.run(plan,start,end,lambda *a:{'evidence':{'complete':True},'findings':previous})
+    partial = store.run(plan,start,end,lambda *a:{
+        'status':'partial_assessment',
+        'evidence':{'complete':True,'recovery_policy':'object_present','coverage_keys':['sample'],
+                    'non_recovery_pairs':[['sample','zero_sales_with_units']]},
+        'findings':[finding('missing_product_cost','new')],
+    })
+    assert partial['status']=='partial_assessment'
+    assert {i['type'] for i in partial['events']}=={'run_failed','new'}
+    assert {i['object']:i['status'] for i in store.incidents()}=={'sample':'open','other':'open','new':'open'}

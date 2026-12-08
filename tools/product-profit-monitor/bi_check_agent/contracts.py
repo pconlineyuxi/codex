@@ -43,6 +43,8 @@ class QueryEvidence(Contract):
     unknown_rule_inputs: list[dict[str, Any]]
     localization_limit: str
     diagnostics: dict[str, Any] | None = None
+    ad_scope_limit: str | None = None
+    not_applicable_rules: list[str] = Field(default_factory=list)
 
     @model_validator(mode='after')
     def consistent_scope(self):

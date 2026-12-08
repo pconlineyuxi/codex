@@ -114,6 +114,7 @@ def query(req: AnomalyQueryRequest, mode='demo', progress=None):
     if total_cap < 1 or byte_cap < 1: raise ValueError('查询累计资源上限必须大于零')
     cap=int(os.getenv('MAX_RESULT_ROWS','50000'))
     if cap < 1: raise ValueError('MAX_RESULT_ROWS 必须大于零')
+    ad_limit=core.ad_scope_limit(req)
     if mode=='demo':
         frames=[demo_rows(req)]
         if progress: progress((req.end_date-req.start_date).days,(req.end_date-req.start_date).days)
@@ -131,18 +132,20 @@ def query(req: AnomalyQueryRequest, mode='demo', progress=None):
                 raise RuntimeError('查询超过累计数据量或内存上限，本次未生成结果。请缩小日期、店铺或平台范围。')
             frames.append(rows)
             if progress: progress(offset+1,(req.end_date-req.start_date).days)
-        if mode=='live':
-            after=_contract(req.start_date,req.end_date)
-            if before != after:
-                raise RuntimeError('查询期间刷新凭据发生变化，本次结果不完整，请重试。')
     rows=pd.concat(frames,ignore_index=True) if frames else pd.DataFrame()
     if mode=='live' and rows.empty:
         raise RuntimeError('真实查询没有数据，尚不能区分无业务与数据缺失，本次不执行恢复判定。')
+    if ad_limit:
+        rows=rows.loc[rows['type'].eq('order')].copy()
+        rows['ad_spend']=float('nan')
     if not rows.empty:
         rows=core._ensure_numeric(core._prepare_date_dimensions(rows))
-    anomalies=core.detect_anomalies(rows,req.anomaly_rules)
+    evaluated_rules=[r for r in req.anomaly_rules if not ad_limit or RULES[r].level!='aggregate']
+    anomalies=core.detect_anomalies(rows,evaluated_rules)
     from bi_check_agent import diagnostics
     assessment=diagnostics.build(rows,anomalies,req,mode,db.run_query)
+    if mode=='live' and before != _contract(req.start_date,req.end_date):
+        raise RuntimeError('查询期间刷新凭据发生变化，本次结果不完整，请重试。')
     evidence={'mode':mode,'complete':mode!='live_test','query_complete':True,'start':str(req.start_date),'end':str(req.end_date),
               'row_count':len(rows),'source':'synthetic_demo' if mode=='demo' else 'bi.ba_mv_profit_order_line_and_ad_info',
               'snapshot': before,'checked_at':datetime.now(timezone.utc).isoformat(),
@@ -151,7 +154,9 @@ def query(req: AnomalyQueryRequest, mode='demo', progress=None):
               'testing_note':'真实测试未核实刷新完整性、币种及源日期时区，不能作为正式巡查或恢复证据。' if mode=='live_test' else None,
               'rule_version':rule_source_version(),'policy_version':diagnostic_policy_version(),
               'applied_filters':applied,'unrestricted_filters':skipped,
-              'query':req.model_dump(mode='json'),'unknown_rule_inputs':rule_unknowns(rows,req.anomaly_rules),
+              'query':req.model_dump(mode='json'),'unknown_rule_inputs':rule_unknowns(rows,evaluated_rules),
+              'ad_scope_limit':ad_limit,
+              'not_applicable_rules':[r for r in req.anomaly_rules if r not in evaluated_rules],
               'localization_limit':'已按统一逻辑核对可用来源；具体证据与未验证原因见 diagnostics。','diagnostics':assessment}
     return QueryResult(rows=rows, aggregate=core.aggregate_product(rows,req.aggregation_dimensions),
                        anomalies=anomalies, evidence=QueryEvidence(**evidence)).as_dict()
@@ -167,12 +172,14 @@ def evaluate_plan(plan,start,end):
     req=AnomalyQueryRequest(start_date=date.fromisoformat(start),end_date=date.fromisoformat(end),
          anomaly_rules=rules, **plan.get('filters',{}))
     result=query(req,plan.get('mode','demo'))
-    if result['evidence']['unknown_rule_inputs']:
-        raise RuntimeError('规则所需字段存在缺失或不可解析值，本次无法完整判断，原异常不标记恢复。')
     findings={}
     from bi_check_agent import diagnostics
     assessments=result['evidence'].get('diagnostics') or {}
     by_object={(obj,item['rule']):item for item in assessments.get('assessments',[]) for obj in item['object_keys']}
+    not_verified = {(obj,rule) for (obj,rule),item in by_object.items()
+                    if item['assessment'] in {'unknown','waiting_data'} or item.get('applicability_state')=='exempt'}
+    blocked_rules = {item['rule'] for item in result['evidence']['unknown_rule_inputs']} | set(result['evidence'].get('not_applicable_rules',[]))
+    partial = bool(result['evidence']['unknown_rule_inputs'] or assessments.get('source_error'))
     thresholds=core.load_yaml('diagnostic_rules.yaml').get('thresholds',{})
     worsening=plan.get('worsening_deltas',{})
     if not isinstance(worsening,dict) or set(worsening)-set(RULE_LABELS):
@@ -186,7 +193,7 @@ def evaluate_plan(plan,start,end):
             # original database precision, as the shared assessments do.
             obj=diagnostics.key_for(original)
             assessed=by_object.get((obj,rule))
-            if assessed and (assessed['assessment'] in {'unknown','waiting_data'} or assessed.get('applicability_state')=='exempt'):
+            if (obj,rule) in not_verified:
                 continue
             fields={k:row.get(k) for k in ['order_id','sku','ir','market_place','store','day','date_order']}
             key=sha256(json.dumps([rule,fields],sort_keys=True).encode()).hexdigest()
@@ -222,9 +229,10 @@ def evaluate_plan(plan,start,end):
     covered={diagnostics.key_for(r) for r in result['rows'].to_dict('records')}
     if not result['rows'].empty:
         covered.update(diagnostics.key_for(r) for r in core.aggregate_product(result['rows'],['marketplace','store','sku','day']).to_dict('records'))
-    return {'findings':list(findings.values()),'evidence':{**result['evidence'],
-            'recovery_policy':'object_present','coverage_keys':sorted(covered),
-            'unresolved_keys':assessments.get('unresolved_keys',[])}}
+    return {'findings':list(findings.values()),'status':'partial_assessment' if partial else 'succeeded',
+            'evidence':{**result['evidence'],'recovery_policy':'object_present','coverage_keys':sorted(covered),
+            'unresolved_keys':assessments.get('unresolved_keys',[]),
+            'non_recovery_pairs':sorted(not_verified),'non_recovery_rules':sorted(blocked_rules)}}
 
 
 def amount_change_percent(previous, current):

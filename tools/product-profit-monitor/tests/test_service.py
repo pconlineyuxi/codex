@@ -191,7 +191,7 @@ def test_missing_rule_operand_never_recovers(tmp_path,monkeypatch):
         d=original(r);d.loc[d.sku=='DEMO-SHIP','shipping_fee']=float('nan');return d
     monkeypatch.setattr(service,'demo_rows',missing)
     second=store.run(plan,'2026-09-08','2026-09-09',service.evaluate_plan)
-    assert second['status']=='failed'
+    assert second['status']=='partial_assessment'
     assert store.incidents()[0]['status']=='open'
 
 
@@ -242,3 +242,18 @@ def test_findings_output_contains_only_grouped_counts():
     assert set(result.columns)=={'sku','anomaly_rules','规则命中样本数'}
     assert result.set_index('anomaly_rules').loc['missing_product_cost','规则命中样本数']==2
     assert without_order_samples({'history':[{'evidence':{'samples':[{'order_name':'private'}], 'count':2}}]})=={'history':[{'evidence':{'count':2}}]}
+
+
+@pytest.mark.parametrize('scope',[{'aggregation_dimensions':['ir']},{'ir':['DEMO-HEALTHY']},{'order_id':['DEMO-20260908-0']}])
+def test_ads_are_unavailable_at_order_or_component_grain(scope):
+    from bi_check_agent import service, profit_analysis
+    query = req(anomaly_rules=['ad_spend_without_sales'], **scope)
+    sql, _, _, _ = core.build_order_line_sql(query)
+    assert "(type = 'ad_daily')" not in sql
+    result = service.query(query)
+    assert set(result['rows']['type']) == {'order'}
+    assert result['aggregate']['Ads cost'].isna().all()
+    assert result['aggregate']['Profit with Ads & Ship'].isna().all()
+    assert result['evidence']['not_applicable_rules']==['ad_spend_without_sales']
+    with pytest.raises(ValueError,match='广告'):
+        profit_analysis.compare(query,query,'demo')

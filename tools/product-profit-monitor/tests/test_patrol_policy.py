@@ -120,7 +120,7 @@ def test_legacy_zero_exception_is_auditable_and_stops_daily_reminder(tmp_path):
 
 def test_shared_diagnostics_defers_same_stale_order():
     r=row();source={**r,'source_cost':0.,'source_sales':0.,'raw_cost':0.,'result_cost':0.,'result_sales':0.,
-                    'result_matches':1,'line_matches':1,'last_scan_at':None}
+                    'result_matches':1,'line_matches':1,'last_scan_at':None,'source_units':r['units'],'result_units':r['units']}
     decision=diagnostics.assess('zero_sales_with_units',r,source,NOW)
     assert decision['applicability_state']=='deferred'
 

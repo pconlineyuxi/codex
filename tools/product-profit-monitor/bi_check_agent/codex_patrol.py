@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import os
+import sqlite3
 from pathlib import Path
 import tempfile
 import sys
@@ -15,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 from dotenv import load_dotenv
-from bi_check_agent import core, service, lifecycle_patrol, patrol_tracking, patrol_policy
+from bi_check_agent import core, service, lifecycle_patrol, patrol_tracking, patrol_policy, patrol_reminders
 from bi_check_agent.diagnostics import public as public_diagnostics
 from bi_check_agent.models import AnomalyQueryRequest
 from bi_check_agent.rule_catalog import rules_with_tag
@@ -71,7 +72,7 @@ def previous_day(now=None):
     return current.astimezone(ZONE).date() - timedelta(days=1)
 
 
-def build_report(day, rules, mode='review', query_fn=None, lifecycle_fn=None, tracking_sink=None):
+def build_report(day, rules, mode='review', query_fn=None, lifecycle_fn=None, tracking_sink=None, now=None):
     if mode not in {'review', 'verified', 'demo'}:
         raise ValueError('未知巡查模式')
     request = AnomalyQueryRequest(start_date=day, end_date=day+timedelta(days=1),
@@ -103,7 +104,7 @@ def build_report(day, rules, mode='review', query_fn=None, lifecycle_fn=None, tr
     lifecycle = None
     if run_lifecycle:
         try:
-            lifecycle = lifecycle_fn(day,rules) if lifecycle_fn else lifecycle_patrol.review(day,rules,tracking_sink=tracking_sink)
+            lifecycle = lifecycle_fn(day,rules) if lifecycle_fn else lifecycle_patrol.review(day,rules,now=now,tracking_sink=tracking_sink)
         except Exception:
             lifecycle = {'status':'failed','job_completion_verified':False,
                 'note':'创建/出库时间复核未完成，请核查只读来源、关联字段与读取上限；未输出原始连接错误。'}
@@ -115,7 +116,7 @@ def build_report(day, rules, mode='review', query_fn=None, lifecycle_fn=None, tr
     status = 'partial_assessment' if unknown else ('empty_unverified' if empty else (
         'observations' if has_observations else ('maturity_unverified' if mode != 'demo' else 'no_hits')))
     return {'schema_version':2, 'mode':mode, 'status':status, 'query_succeeded':True,
-        'checked_at':datetime.now(timezone.utc).isoformat(),
+        'checked_at':(now or datetime.now(timezone.utc)).isoformat(),
         'window':{'start':str(day), 'end_exclusive':str(day+timedelta(days=1)), 'timezone':str(ZONE)},
         'scope':{'platforms':'all', 'stores':'all', 'fixed_excluded_main_ir':list(core.FIXED_EXCLUDED_MAIN_IR), 'null_main_ir_excluded':True},
         'source_record_count':evidence['row_count'], 'rules':rule_summary,
@@ -127,7 +128,7 @@ def build_report(day, rules, mode='review', query_fn=None, lifecycle_fn=None, tr
         'interpretation':'这里统计规则条件命中，不是已确认异常。不同规则可能命中同一记录，命中数不能相加当作订单数；来源记录与广告分组不可混加。'}
 
 
-def failed_report(day, mode, exc):
+def failed_report(day, mode, exc, now=None):
     # Never include raw driver errors, connection strings or credentials.
     detail = '只读检查未完成，请核查数据库连通性、只读权限、配置及读取上限。'
     message = str(exc)
@@ -135,7 +136,7 @@ def failed_report(day, mode, exc):
                      '查询期间刷新凭据', '真实查询没有数据', '未配置 DATABASE_URL')
     if message.startswith(safe_prefixes): detail = message
     return {'schema_version':1,'mode':mode,'status':'failed','query_succeeded':False,
-        'checked_at':datetime.now(timezone.utc).isoformat(),
+        'checked_at':(now or datetime.now(timezone.utc)).isoformat(),
         'window':{'start':str(day),'end_exclusive':str(day+timedelta(days=1)),'timezone':str(ZONE)},
         'error':{'type':type(exc).__name__,'message':detail}, 'rules':[], 'finding_groups':[],
         'limitations':['本次执行失败，不能解释为没有异常；上次成功结果另行保留。']}
@@ -246,6 +247,85 @@ def persist(report, output):
     return report
 
 
+def output_dir():
+    configured = os.getenv('PROFIT_PATROL_OUTPUT_DIR')
+    return (ROOT / (configured or '.runtime/codex-patrol')).resolve()
+
+
+def demo_snapshot(day, now, rules, sink):
+    request = AnomalyQueryRequest(start_date=day,end_date=day+timedelta(days=1))
+    source = service.demo_rows(request).query("type == 'order'").reset_index(drop=True)
+    source['order_line_id'] = [day.toordinal()*10+i for i in source.index]
+    source['order_number'] = source['order_id']
+    source['actual_ir'] = source['ir']
+    source['order_id'] = source['order_line_id']
+    source['product_id'] = source.index
+    source['line_matches'] = 1
+    events = source[['order_line_id','order_id','product_id','order_number','line_matches','actual_ir']]
+    sink(patrol_tracking.collect_snapshot(day, now, events, events, source,
+        [r for r in lifecycle_patrol.SALES_RULES if r in rules],
+        [r for r in lifecycle_patrol.COST_RULES if r in rules]))
+
+
+def run_patrol(day=None, rules=None, mode='review', *, output=None, history_days=None,
+               now=None, progress=None, deliver=True):
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        raise ValueError('必须传入带时区的时间')
+    day = day or previous_day(now)
+    if day >= now.astimezone(ZONE).date():
+        raise ValueError('日常巡查只检查已经结束的业务日')
+    days = patrol_policy.POLICY['history_days'] if history_days is None else history_days
+    if not 1 <= days <= patrol_policy.POLICY['history_days']:
+        raise ValueError('历史报告回看范围超出配置；已入库未解决项不受此窗口截断')
+    if mode not in {'review','verified','demo'}:
+        raise ValueError('未知巡查模式')
+    output = Path(output) if output is not None else output_dir()
+    mode_dir = output/mode
+    rules = list(service.RULE_LABELS) if rules is None else rules
+    with patrol_tracking.locked(mode_dir):
+        snapshots = []
+        try:
+            report = build_report(day,rules,mode,tracking_sink=snapshots.append,now=now)
+        except Exception as exc:
+            report = failed_report(day,mode,exc,now)
+        if mode == 'demo' and report['query_succeeded']:
+            demo_snapshot(day, now, rules, snapshots.append)
+        state = None
+        try:
+            state = patrol_tracking.load_state(mode_dir)
+            def synthetic_history(target, selected, checked_at, sink, _targets):
+                if target == day and not report['query_succeeded']:
+                    raise RuntimeError('演示巡查读取失败')
+                demo_snapshot(target,checked_at,selected,sink)
+            patrol_tracking.review_history(report,state,mode_dir,snapshots,now,days,
+                review_fn=synthetic_history if mode=='demo' else None,progress=progress,deliver=deliver)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+            state = None
+            report['history_review'] = {'status':'failed','error':'历史状态、报告或提醒记录不可读，原跟踪文件保留。'}
+            report['notification'] = {'should_notify':True,'items':[],'health_changes':{'history':{'previous':None,'current':'failed'}}}
+            if report['query_succeeded']:
+                report['status'] = 'partial_assessment'
+        report = persist(report,output)
+        if state is not None:
+            atomic_json(mode_dir/'tracking-state.json',state)
+        return report
+
+
+def read_notification(mode_dir, report):
+    notification = report.get('notification')
+    if notification is None:
+        return None
+    # Old archives lack stable per-item IDs. Wait for a fresh patrol before
+    # presenting those archived items as today's actionable reminders.
+    notification = {**notification, 'items':[i for i in notification['items'] if i.get('case_id')]}
+    try:
+        return patrol_reminders.current_notification(notification,patrol_reminders.decisions(mode_dir))
+    except (OSError, sqlite3.Error):
+        health = {**notification['health_changes'], 'reminders':{'previous':None,'current':'failed'}}
+        return {**notification,'items':[],'should_notify':True,'health_changes':health}
+
+
 def main(argv=None):
     load_dotenv(ROOT/'.env')
     p=argparse.ArgumentParser(description='Codex headless Product Profit review (read only)')
@@ -253,49 +333,28 @@ def main(argv=None):
     p.add_argument('--mode',choices=['review','verified','demo'],default='review')
     p.add_argument('--rules',choices=['all','core'],default='all')
     p.add_argument('--list-rules',action='store_true',help='Print the shared rulebook without querying the database')
-    p.add_argument('--output-dir',type=Path,default=ROOT/'.runtime/codex-patrol')
+    p.add_argument('--output-dir',type=Path)
     p.add_argument('--history-days',type=int,default=patrol_policy.POLICY['history_days'],help='Historical report lookback; unresolved items remain tracked beyond this window')
     args=p.parse_args(argv)
     if args.list_rules:
         from bi_check_agent.rulebook import render
         print(render())
         return 0
-    day=args.date or previous_day()
-    if day >= datetime.now(ZONE).date(): p.error('日常巡查只检查已经结束的业务日')
-    if not 1 <= args.history_days <= patrol_policy.POLICY['history_days']: p.error('历史报告回看范围超出配置；已入库未解决项不受此窗口截断')
+    output = args.output_dir or output_dir()
     rules=list(service.RULE_LABELS) if args.rules=='all' else CORE_RULES
-    if args.mode=='demo':
-        try: report=build_report(day,rules,args.mode)
-        except Exception as exc: report=failed_report(day,args.mode,exc)
-        report=persist(report,args.output_dir)
-    else:
-        mode_dir=args.output_dir/args.mode
-        try:
-            with patrol_tracking.locked(mode_dir):
-                snapshots=[]
-                try: report=build_report(day,rules,args.mode,tracking_sink=snapshots.append)
-                except Exception as exc: report=failed_report(day,args.mode,exc)
-                state=None
-                try:
-                    state=patrol_tracking.load_state(mode_dir)
-                    patrol_tracking.review_history(report,state,mode_dir,snapshots,datetime.now(timezone.utc),args.history_days,
-                        progress=lambda day,status:print(json.dumps({'history_event_day':day,'phase':status}),file=sys.stderr,flush=True))
-                except Exception:
-                    state=None
-                    report['history_review']={'status':'failed','error':'历史状态或报告不可读，原跟踪文件保留；本次不关闭任何历史疑点。'}
-                    report['notification']={'should_notify':True,'items':[],'health_changes':{'history':'failed'}}
-                    if report['query_succeeded']: report['status']='partial_assessment'
-                report=persist(report,args.output_dir)
-                if state is not None:
-                    atomic_json(mode_dir/'tracking-state.json',state)
-                    (mode_dir/'tracking-state.json').chmod(0o600)
-        except RuntimeError as exc:
-            # Includes lock contention: never race another patrol's writes.
-            print(json.dumps({'status':'failed','query_succeeded':False,'error':'巡查运行冲突或本地归档未完成；未覆盖历史跟踪状态。'},ensure_ascii=False))
-            return 1
+    try:
+        report = run_patrol(args.date,rules,args.mode,output=output,history_days=args.history_days,
+            progress=lambda day,status:print(json.dumps({'history_event_day':day,'phase':status}),file=sys.stderr,flush=True))
+    except ValueError as exc:
+        p.error(str(exc))
+    except (OSError, RuntimeError):
+        print(json.dumps({'status':'failed','query_succeeded':False,'error':'已有巡查在运行，或归档未完成。请重试并检查本地归档。'},ensure_ascii=False))
+        return 1
     fields=['status','query_succeeded','window','changed_since_previous_run','artifacts']
-    if 'notification' in report: fields.append('notification')
-    print(json.dumps({k:report[k] for k in fields},ensure_ascii=False))
+    summary = {k:report[k] for k in fields}
+    if 'notification' in report:
+        summary['notification'] = read_notification(output/args.mode, report)
+    print(json.dumps(summary,ensure_ascii=False))
     return 0 if report['query_succeeded'] else 1
 
 

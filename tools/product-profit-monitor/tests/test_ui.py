@@ -161,3 +161,27 @@ def test_old_profit_snapshot_cannot_silently_use_aggregate_chat(tmp_path,monkeyp
     assert len(app.metric)==3
     assert app.chat_input[0].disabled
     assert any('旧结果没有保留源数据' in info.value for info in app.info)
+
+
+def test_editing_question_invalidates_draft_and_scope_confirmation(tmp_path,monkeypatch):
+    from pathlib import Path
+    from bi_check_agent import ui
+    monkeypatch.setenv('PROFIT_STATE_DB',str(tmp_path/'state.sqlite3'))
+    def parse(text):
+        return {'start_date':'2026-11-01' if text=='查 A' else '2026-12-01','end_date':'2026-12-02',
+                'ai_status':'succeeded','anomaly_rules':[]}
+    monkeypatch.setattr(ui,'parse_business_description',parse)
+    app=AppTest.from_file(str(Path(__file__).resolve().parents[1]/'app.py')).run()
+    app.radio[0].set_value('业务问题定位').run()
+    def button(label):return next(b for b in app.button if b.label==label)
+    def question():return next(t for t in app.text_area if t.label=='业务问题')
+    question().set_value('查 A').run()
+    assert button('执行查询与检查').disabled
+    button('解析为查询草稿').click().run()
+    next(c for c in app.checkbox if c.label=='我已核对查询日期、业务范围和检查规则').check().run()
+    assert not button('执行查询与检查').disabled
+    question().set_value('查 B').run()
+    assert button('执行查询与检查').disabled
+    button('解析为查询草稿').click().run()
+    assert str(next(d for d in app.date_input if d.label=='开始日期').value)=='2026-12-01'
+    assert button('执行查询与检查').disabled

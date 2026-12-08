@@ -7,7 +7,7 @@ import json
 import os
 from uuid import uuid4
 
-from bi_check_agent import service
+from bi_check_agent import core, service
 from bi_check_agent.ai_errors import AIServiceError, failure_detail
 from bi_check_agent.models import AnomalyQueryRequest
 from bi_check_agent.contracts import AnalysisSnapshot
@@ -31,6 +31,8 @@ def compare(current: AnomalyQueryRequest, previous: AnomalyQueryRequest, mode, p
     right = previous.model_dump(exclude={'start_date', 'end_date'})
     if left != right:
         raise ValueError('两个时期必须使用相同的业务筛选与汇总维度。')
+    if reason := core.ad_scope_limit(current):
+        raise ValueError(reason+' 请调整筛选条件或汇总维度后再比较含广告的利润。')
     total = (current.end_date-current.start_date).days + (previous.end_date-previous.start_date).days
     previous_days = (previous.end_date-previous.start_date).days
     def update(label, offset):

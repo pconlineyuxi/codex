@@ -41,13 +41,13 @@ def cost_due(scan, now):
 
 SOURCE_SQL = """
 SELECT p.order_line_id,p.order_name AS order_id,p.market_place,p.store,p.sku,p.ir,p.date_order,
-       p.product_cost_unit AS source_cost,p.price_subtotal-ABS(p.promotion) AS source_sales,
+       p.product_cost_unit AS source_cost,p.price_subtotal-ABS(p.promotion) AS source_sales, p.units AS source_units,
        p.hardware_cost AS source_hardware_cost,p.removed_hardware AS source_removed_hardware,
        sl.product_cost_unit AS raw_cost,sl.order_id AS raw_order_id,sl.product_id,so.create_date AS created_at,so.name AS order_number,
        so.state AS order_state,so.walmart_status,so.is_amazon_canceled,
        so.amz_fulfullment_order_status,so.cwzy_ss_order_status,sl.qty_delivered,
        outbound.last_scan_at,outbound.positive_scan_records, matches.line_matches,
-       mv.result_matches,mv.result_cost,mv.result_sales
+       mv.result_matches,mv.result_cost,mv.result_sales,mv.result_units,mv.result_hardware_cost,mv.result_removed_hardware
 FROM bi.ba_profit_order_line_info p
 JOIN public.sale_order_line sl ON sl.id=p.order_line_id
 JOIN public.sale_order so ON so.id=sl.order_id
@@ -61,7 +61,8 @@ LEFT JOIN LATERAL (
 ) matches ON TRUE
 LEFT JOIN LATERAL (
     SELECT COUNT(*) AS result_matches,MIN(m.product_cost_unit) AS result_cost,
-           MIN(m.price_subtotal-ABS(m.promotion)) AS result_sales
+           MIN(m.price_subtotal-ABS(m.promotion)) AS result_sales, MIN(m.units) AS result_units,
+           MIN(m.hardware_cost) AS result_hardware_cost, MIN(m.removed_hardware) AS result_removed_hardware
     FROM bi.ba_mv_profit_order_line_and_ad_info m
     WHERE m.type='order' AND m.order_name=p.order_name
       AND m.market_place IS NOT DISTINCT FROM p.market_place
@@ -90,7 +91,8 @@ def fetch_source(rows, request, query_fn):
         if kind=='cost':
             # The deployed profit view takes cost unchanged from this base view.
             # Avoid its unrelated settlement/promotion joins for cost-only probes.
-            sql=sql.replace('FROM bi.ba_profit_order_line_info p','FROM bi.ba_order_line_info p').replace('p.price_subtotal-ABS(p.promotion) AS source_sales','NULL::double precision AS source_sales')
+            sql=sql.replace('FROM bi.ba_profit_order_line_info p','FROM bi.ba_order_line_info p').replace('p.price_subtotal-ABS(p.promotion) AS source_sales, p.units AS source_units',
+                    'NULL::double precision AS source_sales, NULL::double precision AS source_units')
         from bi_check_agent.db import source_timezone
         with source_timezone():
             frame = query_fn(sql.format(placeholders=placeholders), params)
@@ -129,19 +131,32 @@ def assess(rule, row, source, now, *, matches=1):
     if pd.isna(source['result_matches']) or source['result_matches'] != 1:
         result.update(reason_code='ambiguous_result',conclusion='结果视图缺少唯一对应记录，无法验证本次候选。')
         return result
-    field, observed = ('result_cost','product_cost_unit') if rule in COST_RULES else ('result_sales','sales')
+    operands = {'result_cost':'product_cost_unit'} if rule in COST_RULES else {'result_sales':'sales'}
+    if rule in {'zero_sales_with_units','zero_units_with_sales'}:
+        operands['result_units'] = 'units'
+        required += ['result_units','source_units']
+    if rule=='unit_cost_non_positive':
+        operands.update(result_hardware_cost='hardware_cost',result_removed_hardware='removed_hardware')
+        required += ['result_hardware_cost','result_removed_hardware','source_hardware_cost','source_removed_hardware']
+    if any(key not in source for key in required):
+        return result
     def same(a,b):
         if pd.isna(a) or pd.isna(b): return pd.isna(a) and pd.isna(b)
         return abs(float(a)-float(b))<=1e-8
-    if not same(source[field],row.get(observed)):
-        result.update(reason_code='snapshot_changed',conclusion='核查时结果已变化，请重新查询后判断。')
+    if any(not same(source[key],row.get(value)) for key,value in operands.items()):
+        result.update(reason_code='snapshot_changed',conclusion='核查时结果金额或数量已变化，请重新查询后判断。')
         return result
-    if rule in COST_RULES and any(k in source and not same(source[k],row.get(v))
-            for k,v in [('source_hardware_cost','hardware_cost'),('source_removed_hardware','removed_hardware')]):
-        result.update(reason_code='snapshot_changed',conclusion='核查时装拆件成本已变化，请重新查询后判断。')
-        return result
-    applicability = patrol_policy.decision(rule,{**row,**source},now)
-    if applicability and (applicability['reason'] not in {'stale_unfulfilled','confirmed_marketing_sample'} or same(source['source_sales'],source['result_sales'])):
+    source_fields = {k:k.replace('result_','source_') for k in operands}
+    source_changed = any(not same(source[result_key],source[source_key]) for result_key,source_key in source_fields.items())
+    if rule in {'zero_sales_with_units','zero_units_with_sales','unit_cost_non_positive'}:
+        if any(pd.isna(source[key]) for key in {*operands,*source_fields.values()}):
+            result.update(reason_code='source_operand_missing',conclusion='销售数量或总成本计算所需字段缺失，无法复核规则。')
+            return result
+    context = {**row,**source}
+    if 'result_units' in operands:
+        context['units'] = source['source_units']
+    applicability = patrol_policy.decision(rule,context,now)
+    if applicability and (applicability['reason'] not in {'stale_unfulfilled','confirmed_marketing_sample'} or not source_changed):
         state = applicability['state']
         result.update(assessment={'exempt':'business_observation','deferred':'waiting_data','unknown':'unknown'}[state],
                       cause_status='not_applicable' if state=='exempt' else 'unresolved',
@@ -153,7 +168,8 @@ def assess(rule, row, source, now, *, matches=1):
         return result
     result['missing_evidence'] = ['对应补齐任务的完成记录及覆盖范围']
     result['facts'] = ['已唯一关联到订单行及本次结果记录。']
-    result['measurements']={k:None if pd.isna(source[k]) else float(source[k]) for k in ['raw_cost','source_cost','result_cost','source_sales','result_sales']}
+    measurements = {'raw_cost','source_cost','result_cost','source_sales','result_sales',*operands,*source_fields.values()}
+    result['measurements']={k:None if pd.isna(source[k]) else float(source[k]) for k in sorted(measurements)}
     result['sources']=['public.sale_order_line','public.order_outbound_history',
                        'bi.ba_order_line_info' if source.get('_source_kind')=='cost' else 'bi.ba_profit_order_line_info',
                        'bi.ba_mv_profit_order_line_and_ad_info']
@@ -170,13 +186,13 @@ def assess(rule, row, source, now, *, matches=1):
             result.update(assessment='waiting_data',reason_code='before_cost_deadline',conclusion='尚未到出库后次日纽约时间 09:00 的预期成本补齐时点。')
             return result
         result['facts'].append('已超过预期成本补齐时点；此时点不代表任务成功。')
-        if pd.isna(source['raw_cost']):
+        if rule=='missing_product_cost' and pd.isna(source['raw_cost']):
             result.update(assessment='suspected_error',cause_status='pending',reason_code='raw_cost_missing',
                           conclusion='已定位到销售订单行原始成本字段为空；为何未写入仍待任务证据核实。')
             result['facts'].append('销售订单行原始成本字段为空。')
-        elif not same(source['source_cost'], source['result_cost']):
+        elif source_changed:
             result.update(assessment='verified_difference',cause_status='pending',reason_code='source_result_mismatch',
-                          conclusion='同一次来源核查中，直接利润来源与结果视图成本不一致；刷新或计算原因仍待核实。')
+                          conclusion='同一次来源核查中，直接利润来源与结果视图的成本字段不一致；刷新或计算原因仍待核实。')
             result['facts'].append('同一次数据库读取已验证来源与结果成本不一致。')
         else:
             result.update(assessment='suspected_error',cause_status='pending',reason_code='cost_still_non_positive',
@@ -188,9 +204,9 @@ def assess(rule, row, source, now, *, matches=1):
         due = datetime.combine(created.tz_convert(ZONE).date()+timedelta(days=1),time(),ZONE)
         if now < due:
             result.update(assessment='waiting_data',reason_code='before_sales_deadline',conclusion='尚未到创建当日销售补齐的预期时点。')
-        elif not same(source['source_sales'],source['result_sales']):
-            result.update(assessment='verified_difference',cause_status='pending',reason_code='source_result_mismatch',conclusion='直接利润来源与结果视图销售金额不一致，原因待核实。')
-            result['facts'].append('同一次数据库读取已验证来源与结果销售金额不一致。')
+        elif source_changed:
+            result.update(assessment='verified_difference',cause_status='pending',reason_code='source_result_mismatch',conclusion='直接利润来源与结果视图的销售金额或数量不一致，原因待核实。')
+            result['facts'].append('同一次数据库读取已验证来源与结果的销售金额或数量不一致。')
         else:
             result.update(assessment='suspected_error',cause_status='pending',reason_code='sales_still_abnormal',conclusion='超过预期补齐时点后来源销售仍命中规则，需核对原始销售及补齐任务。')
     return result
@@ -199,18 +215,19 @@ def assess(rule, row, source, now, *, matches=1):
 def build(rows, anomalies, request, mode, query_fn, now=None):
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None: raise ValueError('核查时间必须带时区')
-    source, failure = pd.DataFrame(), None
-    targeted = bool(set(request.anomaly_rules) & (COST_RULES | SALES_RULES)) and not anomalies.empty
-    if targeted and mode!='demo':
-        try:
-            frames=[]
-            for rules in [COST_RULES,SALES_RULES]:
-                candidates=anomalies[anomalies['anomaly_rules'].map(lambda value:bool(set(value.split(', ')) & rules))]
-                if not candidates.empty:
-                    part=request.model_copy(update={'anomaly_rules':sorted(set(request.anomaly_rules)&rules)})
-                    frames.append(fetch_source(candidates,part,query_fn))
-            source=pd.concat(frames,ignore_index=True) if frames else pd.DataFrame()
-        except Exception: failure='来源核查未完成，保留候选，不确认原因或恢复。'
+    failures, frames = [], []
+    if not anomalies.empty and mode!='demo':
+        for kind, rules in [('cost',COST_RULES),('sales',SALES_RULES)]:
+            candidates=anomalies[anomalies['anomaly_rules'].map(lambda value:bool(set(value.split(', ')) & rules))]
+            if candidates.empty:
+                continue
+            part=request.model_copy(update={'anomaly_rules':sorted(set(request.anomaly_rules)&rules)})
+            try:
+                frames.append(fetch_source(candidates,part,query_fn))
+            except Exception:
+                failures.append(kind)
+    source=pd.concat(frames,ignore_index=True) if frames else pd.DataFrame()
+    failure='来源核查未完成，保留候选，不确认原因或恢复。' if failures else None
     indexed = {}
     for record in source.to_dict('records'):
         indexed.setdefault((key_for(record),record['_source_kind']),[]).append(record)
@@ -251,7 +268,7 @@ def build(rows, anomalies, request, mode, query_fn, now=None):
     return {'schema_version':1,'source_status':'failed' if failure else ('read' if not source.empty else 'not_read'),
             'checked_at':now.isoformat(),
             'source_session_timezone':'UTC','business_timezone':str(ZONE),
-            'source_error':failure,'job_completion_verified':False,'assessments':items,
+            'source_error':failure,'failed_cohorts':failures,'job_completion_verified':False,'assessments':items,
             'unresolved_keys':sorted(unresolved),
             'summary':{state:len({obj for i in items if i['assessment']==state for obj in i['object_keys']}) for state in LABELS},
             'rule_hit_count':sum(i['count'] for i in items),

@@ -221,15 +221,17 @@ class MonitorStore:
             events = []
             fault = db.execute('SELECT * FROM failures WHERE scope=?', (run_id,)).fetchone()
             seq = fault['sequence'] if fault else 0
-            if error:
+            partial = result.get('status')=='partial_assessment'
+            status = 'failed' if error else ('partial_assessment' if partial else 'succeeded')
+            if error or partial:
                 if not fault or not fault['active']:
                     seq += 1
-                    events.append({'type': 'run_failed', 'run_id': run_id, 'sequence': seq, 'error': error, 'window_start': window_start, 'window_end': window_end})
+                    events.append({'type': 'run_failed', 'run_id': run_id, 'sequence': seq, 'error': error or '部分证据未完成', 'window_start': window_start, 'window_end': window_end})
                 db.execute('INSERT OR REPLACE INTO failures VALUES(?,?,?)', (run_id, 1, seq))
-            else:
-                if fault and fault['active']:
-                    events.append({'type': 'run_recovered', 'run_id': run_id, 'sequence': seq, 'window_start': window_start, 'window_end': window_end})
-                    db.execute('UPDATE failures SET active=0 WHERE scope=?', (run_id,))
+            elif fault and fault['active']:
+                events.append({'type': 'run_recovered', 'run_id': run_id, 'sequence': seq, 'window_start': window_start, 'window_end': window_end})
+                db.execute('UPDATE failures SET active=0 WHERE scope=?', (run_id,))
+            if not error:
                 active_ids = set()
                 for f in result['findings']:
                     iid = _key([scope, window_start, window_end, f['rule'], f['key']])
@@ -247,13 +249,19 @@ class MonitorStore:
                         record = {'type': event, 'run_id': run_id, 'incident_id': iid, 'at': now, 'value': f['value'], 'rule': f['rule'], 'object': f['object'], 'window_start': window_start, 'window_end': window_end}
                         events.append(record)
                         db.execute('INSERT INTO history(incident_id,body) VALUES(?,?)', (iid, _json(record)))
+                evidence = result['evidence']
+                covered = set(evidence.get('coverage_keys',[]))
+                blocked_rules = set(evidence.get('non_recovery_rules',[]))
+                non_recovery = {tuple(pair) for pair in evidence.get('non_recovery_pairs',[])}
+                unresolved = set(evidence.get('unresolved_keys',[])) if 'non_recovery_pairs' not in evidence else set()
                 for row in db.execute('SELECT id,body FROM incidents WHERE scope=? AND window_start=? AND window_end=? AND status=?', (scope, window_start, window_end, 'open')).fetchall():
                     if row['id'] in active_ids:
                         continue
                     item = json.loads(row['body'])
                     if result['evidence'].get('recovery_policy') == 'object_present':
                         obj=item.get('evidence',{}).get('object_key')
-                        if not obj or obj not in result['evidence'].get('coverage_keys',[]) or obj in result['evidence'].get('unresolved_keys',[]):
+                        if (not obj or obj not in covered or obj in unresolved or item['rule'] in blocked_rules
+                                or (obj,item['rule']) in non_recovery):
                             item['verification_status']='not_verified'
                             item['verification_note']='本次对象未覆盖或条件尚未核实，保留待核查状态。'
                             db.execute('UPDATE incidents SET body=? WHERE id=?',(_json(item),row['id']))
@@ -263,8 +271,8 @@ class MonitorStore:
                     events.append(record)
                     db.execute('UPDATE incidents SET status=?,body=? WHERE id=?', ('recovered', _json(item), row['id']))
                     db.execute('INSERT INTO history(incident_id,body) VALUES(?,?)', (row['id'], _json(record)))
-            body = {'mode': plan['mode'], 'rule_source_version': source_version, 'policy_version': policy_version, 'evidence': result['evidence'], 'events': events, 'error': error, 'attempt_history': previous.get('attempt_history', []) + [{'attempt': attempts, 'at': now, 'status': 'failed' if error else 'succeeded', 'error': error, 'rule_source_version': source_version, 'policy_version': policy_version}]}
-            db.execute('UPDATE runs SET status=?,lease_until=0,updated=?,body=? WHERE id=?', ('failed' if error else 'succeeded', time.time(), _json(body), run_id))
+            body = {'mode': plan['mode'], 'rule_source_version': source_version, 'policy_version': policy_version, 'evidence': result['evidence'], 'events': events, 'error': error, 'attempt_history': previous.get('attempt_history', []) + [{'attempt': attempts, 'at': now, 'status': status, 'error': error, 'rule_source_version': source_version, 'policy_version': policy_version}]}
+            db.execute('UPDATE runs SET status=?,lease_until=0,updated=?,body=? WHERE id=?', (status, time.time(), _json(body), run_id))
             self._queue(db, plan, run_id, events, result['evidence'])
             return self._run_row(db.execute('SELECT * FROM runs WHERE id=?', (run_id,)).fetchone())
 
@@ -290,7 +298,7 @@ class MonitorStore:
                     windows.add((day, end))
                 # Interrupted/failed windows survive restarts even when outside lookback.
                 for r in runs.values():
-                    if r['scope'] == scope and r['status'] in ('running', 'failed'):
+                    if r['scope'] == scope and r['status'] in ('running', 'failed', 'partial_assessment'):
                         windows.add((r['window_start'], r['window_end']))
                 for start, end in sorted(windows):
                     r = runs.get(_key([scope, start, end]))
@@ -299,7 +307,7 @@ class MonitorStore:
                         continue
                     if checked_today and r['status'] == 'succeeded' and r.get('rule_source_version') == source_version:
                         continue
-                    if r and r['status'] == 'failed' and local.timestamp() - r['updated'] < 300:
+                    if r and r['status'] in ('failed', 'partial_assessment') and local.timestamp() - r['updated'] < 300:
                         continue
                     due.append((plan, start, end))
             except Exception as exc:

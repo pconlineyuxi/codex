@@ -108,7 +108,9 @@ def test_lifecycle_tracking_web_agree_and_failed_history_is_visible(tmp_path,rec
     assert len([x for x in snap[0]['observations'] if x['state']=='exempt'])==2
     assert all(x not in json.dumps(report) for x in ['order_line_id','product_id','order_id'])
     src={**r,'result_matches':1,'result_cost':0.,'result_sales':29.99,'source_cost':0.,'source_sales':29.99,
-         'raw_cost':0.,'last_scan_at':'2026-10-28 13:00','line_matches':1}
+         'raw_cost':0.,'last_scan_at':'2026-10-28 13:00','line_matches':1,
+         'result_hardware_cost':r['hardware_cost'],'result_removed_hardware':r['removed_hardware'],
+         'source_hardware_cost':r['hardware_cost'],'source_removed_hardware':r['removed_hardware']}
     assert diagnostics.assess('unit_cost_non_positive',r,src,now)['reason_code']==reason
     r['cost_review']={'status':'failed','code':'evidence_read_failed','gift_verified':False,'summary':'未完成'}
     snap=patrol_tracking.collect_snapshot(day,now,pd.DataFrame(),cost.drop(columns='cost_review'),pd.DataFrame([r]),[],['unit_cost_non_positive'])
@@ -171,7 +173,8 @@ def test_public_evidence_serializes_missing_dimensions_without_nan():
 def test_gift_exception_cannot_hide_changed_hardware_snapshot():
     r=row();src={**r,'cost_review':p.judge(context(),[],moves(),messages()),'result_matches':1,
         'result_cost':0.,'result_sales':29.99,'source_cost':0.,'source_sales':29.99,'raw_cost':0.,
-        'last_scan_at':'2026-10-28 13:00','line_matches':1,'source_hardware_cost':10.,'source_removed_hardware':0.}
+        'last_scan_at':'2026-10-28 13:00','line_matches':1,'source_hardware_cost':10.,'source_removed_hardware':0.,
+        'result_hardware_cost':10.,'result_removed_hardware':0.}
     now=datetime(2026,11,4,15,tzinfo=timezone.utc)
     result=diagnostics.assess('unit_cost_non_positive',r,src,now)
     assert result['reason_code']=='snapshot_changed' and result['assessment']=='unknown'
