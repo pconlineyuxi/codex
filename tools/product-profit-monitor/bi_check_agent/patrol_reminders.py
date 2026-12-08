@@ -42,7 +42,7 @@ def _read(mode_dir, sql, params=()):
 
 def decisions(mode_dir):
     return {row['case_id']: row for row in _read(mode_dir, """
-        SELECT a.seq, a.case_id, a.ignored, a.reason, a.actor, a.at, a.member_keys
+        SELECT a.*
         FROM actions a
         JOIN (SELECT MAX(seq) AS seq FROM actions GROUP BY case_id) latest USING (seq)
     """)}
@@ -67,9 +67,13 @@ def change(mode_dir, case_id, *, ignore, actor, reason='', expected_seq=None):
             CREATE TABLE IF NOT EXISTS actions (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 case_id TEXT NOT NULL, ignored INTEGER NOT NULL CHECK(ignored IN (0,1)),
-                reason TEXT NOT NULL, actor TEXT NOT NULL, at TEXT NOT NULL, member_keys TEXT NOT NULL
+                reason TEXT NOT NULL, actor TEXT NOT NULL, at TEXT NOT NULL, member_keys TEXT NOT NULL,
+                legacy_references TEXT NOT NULL DEFAULT '[]'
             )
         """)
+        columns = {row['name'] for row in connection.execute('PRAGMA table_info(actions)')}
+        if 'legacy_references' not in columns:
+            connection.execute("ALTER TABLE actions ADD COLUMN legacy_references TEXT NOT NULL DEFAULT '[]'")
         connection.execute('CREATE INDEX IF NOT EXISTS actions_case_seq ON actions(case_id, seq)')
         previous = connection.execute(
             'SELECT seq, ignored FROM actions WHERE case_id=? ORDER BY seq DESC LIMIT 1', (case_id,),
@@ -78,9 +82,11 @@ def change(mode_dir, case_id, *, ignore, actor, reason='', expected_seq=None):
             return False
         if (previous['seq'] if previous else None) != expected_seq:
             raise ValueError('另一会话已更新这条问题，请刷新后再操作。')
-        connection.execute('INSERT INTO actions(case_id,ignored,reason,actor,at,member_keys) VALUES (?,?,?,?,?,?)',
+        has_old_identity = case['identity_kind']=='legacy_group' and 'legacy_member_keys' not in case
+        references = (case.get('order_numbers') or []) if ignore and has_old_identity else []
+        connection.execute('INSERT INTO actions(case_id,ignored,reason,actor,at,member_keys,legacy_references) VALUES (?,?,?,?,?,?,?)',
             (case_id, int(ignore), reason if ignore else '', actor, datetime.now(timezone.utc).isoformat(),
-             json.dumps(case.get('legacy_member_keys', []) if ignore else [])))
+             json.dumps(case.get('legacy_member_keys', []) if ignore else []), json.dumps(references)))
         return True
 
 

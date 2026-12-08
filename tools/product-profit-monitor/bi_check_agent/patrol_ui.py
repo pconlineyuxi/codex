@@ -91,6 +91,9 @@ def _check_summary(mode_dir, report, mode):
         st.warning('部分日期复查失败，原疑点仍保留。'+ '、'.join(coverage['failed_event_days']))
     notification = codex_patrol.read_notification(mode_dir,report)
     st.markdown('**本次需关注**')
+    archived = report.get('notification') or {}
+    if archived.get('items') and not any(i.get('case_id') for i in archived['items']):
+        st.caption('这份归档生成于提醒管理上线前。重新运行巡检可生成当前提醒，历史问题仍可直接查看。')
     if notification:
         for key, change in notification['health_changes'].items():
             current = change.get('current') if isinstance(change,dict) else change

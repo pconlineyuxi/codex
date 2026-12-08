@@ -175,3 +175,21 @@ def test_shared_mode_requires_allowlisted_reader_and_editor(monkeypatch):
         assert bool(patrol_ui.operator('live'))==can_edit
     monkeypatch.setattr(patrol_ui.st,'user',SimpleNamespace(is_logged_in=False))
     assert patrol_ui.shared_account('read') is None
+
+
+def test_preupgrade_legacy_ignore_adopts_only_unique_known_reference(tmp_path):
+    s = state()
+    legacy = observation(identity_kind='legacy_group',order_numbers=['KNOWN'])
+    case_id = tracking.identity(legacy)
+    s['cases'][case_id] = tracking._new_case(legacy,NOW.isoformat())
+    patrol.atomic_json(tmp_path/'tracking-state.json',s)
+    reminders.change(tmp_path,case_id,ignore=True,reason='已有历史记录',actor='A')
+    known = observation(order_numbers=['KNOWN'])
+    new = observation(line=2,order_numbers=['NEW'])
+    first = report()
+    tracking.review_history(first,s,tmp_path,[snapshot(known,new)],NOW)
+    assert [i['case_id'] for i in first['notification']['items']]==[tracking.identity(new)]
+    another_line = observation(line=3,order_numbers=['KNOWN'])
+    second = report()
+    tracking.review_history(second,s,tmp_path,[snapshot(known,new,another_line)],NOW+timedelta(hours=1))
+    assert [i['case_id'] for i in second['notification']['items']]==[tracking.identity(another_line)]

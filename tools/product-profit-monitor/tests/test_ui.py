@@ -172,7 +172,7 @@ def test_editing_question_invalidates_draft_and_scope_confirmation(tmp_path,monk
                 'ai_status':'succeeded','anomaly_rules':[]}
     monkeypatch.setattr(ui,'parse_business_description',parse)
     app=AppTest.from_file(str(Path(__file__).resolve().parents[1]/'app.py')).run()
-    app.radio[0].set_value('业务问题定位').run()
+    next(widget for widget in app.radio if widget.label=='工作区').set_value('业务问题定位').run()
     def button(label):return next(b for b in app.button if b.label==label)
     def question():return next(t for t in app.text_area if t.label=='业务问题')
     question().set_value('查 A').run()

@@ -259,13 +259,33 @@ def public_case(case_id, case, now, reason=None):
             'notification_reason':reason}
 
 
+def _ignored_group_members(case, action, by_key):
+    members = set(json.loads(action['member_keys']))
+    # Pre-upgrade history may only have an order reference. Bind it once, and
+    # only when it designates exactly one candidate in the original group.
+    if case.get('legacy_binding_action') == action['seq']:
+        return members | set(case.get('legacy_bound_keys',[]))
+    references = json.loads(action.get('legacy_references','[]'))
+    if not references:
+        return members
+    by_order = defaultdict(set)
+    for key, row in by_key.items():
+        if _legacy_matches(case,row):
+            for number in row.get('order_numbers',[]):
+                by_order[number].add(key)
+    bound = set().union(*(by_order[n] for n in references if len(by_order[n])==1))
+    case['legacy_binding_action'] = action['seq']
+    case['legacy_bound_keys'] = sorted(bound)
+    return members | bound
+
+
 def reconcile(state, snapshot, now, changes, case_keys=None, decisions=None):
     decisions = decisions or {}
     day = snapshot['event_day']
     existing = {k:v for k,v in state['cases'].items() if v['event_day']==day and (case_keys is None or k in case_keys)}
     by_key = {identity(r):r for r in snapshot['observations']}
     legacy = {key:case for key,case in existing.items() if case['identity_kind']=='legacy_group'}
-    frozen_members = {key:set(json.loads(decisions[key]['member_keys'])) for key in legacy
+    frozen_members = {key:_ignored_group_members(case,decisions[key],by_key) for key,case in legacy.items()
                       if key in decisions and decisions[key]['ignored']}
     for key, case in existing.items():
         if key in legacy:
