@@ -193,3 +193,43 @@ def test_preupgrade_legacy_ignore_adopts_only_unique_known_reference(tmp_path):
     second = report()
     tracking.review_history(second,s,tmp_path,[snapshot(known,new,another_line)],NOW+timedelta(hours=1))
     assert [i['case_id'] for i in second['notification']['items']]==[tracking.identity(another_line)]
+
+
+def test_real_patrol_home_opens_evidence_and_history_without_choosing_twice(tmp_path,monkeypatch):
+    monkeypatch.setenv('PROFIT_PATROL_OUTPUT_DIR',str(tmp_path/'patrol'))
+    monkeypatch.setenv('PROFIT_STATE_DB',str(tmp_path/'monitor.sqlite3'))
+    mode_dir = tmp_path/'patrol'/'review'
+    mode_dir.mkdir(parents=True)
+    row = observation(order_numbers=['SO-TEST-01'])
+    key = tracking.identity(row)
+    data = state()
+    latest = report()
+    tracking.review_history(latest,data,mode_dir,[snapshot(row)],NOW)
+    latest['checked_at'] = NOW.isoformat()
+    patrol.atomic_json(mode_dir/'tracking-state.json',data)
+    patrol.atomic_json(mode_dir/'latest.json',latest)
+
+    path = str(Path(__file__).resolve().parents[1]/'app.py')
+    app = AppTest.from_file(path)
+    app.query_params.update({'mode':'live','page':'daily'})
+    app.run()
+    assert not app.exception and not app.error
+    assert [metric.value for metric in app.metric[:2]]==['1','1']
+    next(b for b in app.button if b.label=='查看证据').click().run()
+    assert not app.exception
+    assert app.query_params['case']==[key]
+    assert any(header.value=='核查依据' for header in app.subheader)
+    assert any('下一步' in item.value for item in app.markdown)
+    next(b for b in app.button if b.label=='返回巡查概览').click().run()
+    assert 'case' not in app.query_params
+    next(b for b in app.button if b.label=='查看全部历史问题').click().run()
+    assert app.query_params['page']==['history']
+    next(i for i in app.text_input if i.label=='搜索疑点').set_value('SO-TEST-01').run()
+    next(b for b in app.button if b.label=='查看证据').click().run()
+    assert app.query_params['case']==[key]
+    fresh = AppTest.from_file(path)
+    fresh.query_params.update({'mode':'live','page':'history','case':key})
+    fresh.run()
+    assert not fresh.exception
+    next(b for b in fresh.button if b.label=='返回异常历史').click().run()
+    assert fresh.title[0].value=='异常历史'

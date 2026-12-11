@@ -23,6 +23,8 @@ def test_manual_live_mode_keeps_workspaces_and_optional_store(tmp_path,monkeypat
     next(s for s in app.selectbox if s.label=='数据模式').set_value('live_test').run()
     assert not app.exception
     assert app.radio[0].options==['巡查概览','业务问题定位','利润变化分析','异常历史','巡查计划']
+    assert app.radio[0].value=='巡查概览'
+    next(b for b in app.button if b.label=='定位业务问题').click().run()
     assert next(m for m in app.multiselect if m.label=='店铺（留空为全部）').value==[]
     for page in ['巡查概览','异常历史','巡查计划']:
         next(r for r in app.radio if r.label=='工作区').set_value(page).run()
@@ -53,6 +55,7 @@ def test_store_options_and_all_store_query(tmp_path,monkeypatch):
     monkeypatch.setattr(ui,'query',fake_query)
     app=AppTest.from_file(str(Path(__file__).resolve().parents[1]/'app.py')).run()
     next(s for s in app.selectbox if s.label=='数据模式').set_value('live_test').run()
+    next(b for b in app.button if b.label=='定位业务问题').click().run()
     next(b for b in app.button if b.label=='加载当前日期范围内的平台和店铺选项').click().run()
     selector=next(m for m in app.multiselect if m.label=='店铺（留空为全部）')
     assert selector.options==['Store A','Store B']

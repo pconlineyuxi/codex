@@ -270,7 +270,7 @@ def queries(mode):
     st.write('描述问题，核对范围，再用同一套规则查看证据。')
     if 'question' not in st.session_state:
         st.session_state['question']=st.session_state.get('query_question_buffer','')
-    text=st.text_area('业务问题',placeholder='查昨天 SKU DEMO-COST 的产品成本缺失数据',key='question')
+    text=st.text_area('业务问题',placeholder='查昨天 SKU DEMO-COST 的产品成本缺失数据' if mode=='demo' else '查昨天有广告支出但没有销售的产品',key='question')
     st.session_state['query_question_buffer']=text
     question = text.strip()
     draft_key = ('parsed_query_text', question, mode)
@@ -453,6 +453,33 @@ def plans(store,mode,*,read_only=False):
         st.json(items[:20])
 
 
+WORKSPACES = {
+    'daily': '巡查概览',
+    'query': '业务问题定位',
+    'profit': '利润变化分析',
+    'history': '异常历史',
+    'settings': '巡查计划',
+}
+
+
+def _open_workspace(workspace):
+    st.session_state['workspace'] = WORKSPACES[workspace]
+    _sync_workspace()
+
+
+def _sync_workspace():
+    page = st.session_state['workspace']
+    st.query_params['page'] = next(key for key, label in WORKSPACES.items() if label == page)
+    for key in ('case', 'incident'):
+        if key in st.query_params:
+            del st.query_params[key]
+
+
+def _sync_mode():
+    st.query_params['mode'] = st.session_state['workspace_mode']
+    _open_workspace('daily')
+
+
 def main():
     load_dotenv()
     from bi_check_agent.versioning import rule_source_version
@@ -464,28 +491,35 @@ def main():
         for key in list(st.session_state):
             if key.endswith('business_options'): st.session_state.pop(key,None)
         st.session_state['data_policy']=policy
-    st.set_page_config(page_title='Product Profit · 数据巡查',page_icon='🔎',layout='wide')
-    st.markdown('''<style>
-    .stApp {background:#f6f8fb} h1,h2,h3 {color:#102c41}
-    [data-testid="stSidebar"] {background:#eaf0f5}
-    [data-testid="stMetric"] {background:white;border:1px solid #dce5ec;padding:18px;border-radius:12px}
-    .block-container {padding-top:2.2rem;max-width:1350px}
-    </style>''',unsafe_allow_html=True)
+    st.set_page_config(page_title='Product Profit · 数据巡检',page_icon='🔎',layout='wide')
+    st.markdown("""<style>
+    .stApp {background:var(--secondary-background-color)}
+    .block-container {padding-top:1.6rem;max-width:1200px}
+    .st-key-patrol-summary [data-testid="stMetric"] {padding:.45rem 0}
+    .st-key-patrol-summary [data-testid="stMetricValue"] {font-variant-numeric:tabular-nums}
+    .st-key-patrol-summary h2 {padding-top:0}
+    </style>""",unsafe_allow_html=True)
+    modes = {'demo':'演示数据','live_test':'真实数据测试（只读）','live':'正式巡查数据（只读）'}
+    url_mode = st.query_params.get('mode','demo')
+    url_page = st.query_params.get('page','daily')
+    if st.query_params.get('case') and url_page!='history':
+        url_page = 'daily'
+    elif st.query_params.get('incident'):
+        url_page = 'history'
     with st.sidebar:
-        st.markdown('### PRODUCT PROFIT')
-        st.caption('数据巡查与问题定位')
-        mode=st.selectbox('数据模式',['demo','live_test','live'],index={'demo':0,'live_test':1,'live':2}.get(st.query_params.get('mode','demo'),0),format_func=lambda x:{'demo':'演示数据','live_test':'真实数据测试（只读）','live':'正式巡查数据（只读）'}[x])
-        sections=['巡查概览','业务问题定位','利润变化分析','异常历史','巡查计划']
-        page=st.radio('工作区',sections,index=3 if st.query_params.get('incident') else (2 if st.query_params.get('page')=='profit' else (1 if mode=='live_test' and st.query_params.get('page')!='daily' else 0)))
-        st.divider();st.caption('纽约时间 · 本地开发版')
-        st.caption('演示与真实数据分别记录。所有异常都需要证据，不自动修复数据。')
-        st.link_button('GitHub 项目','https://github.com/pconlineyuxi/codex')
-    st.title('Product Profit 数据工作台')
-    st.caption('数据口径：Sales 为扣促销后的销售额，不是原始售价；促销成本取绝对值。产品成本缺失规则包含空值、零和负数；单件总成本为产品成本 + 改装成本 − 拆件成本。AI 分析的是结果视图筛选后、汇总前的记录，部分字段已转换。')
-    st.caption('固定排除 main_ir：SHIPPING FEE、SHIPMENT DISCOUNT、GIFT WRAPPER FEE、PROMOTION DISCOUNT。按 SQL NOT IN 口径，main_ir 为空的记录也不纳入。')
-    if mode=='demo':st.warning('演示模式 · 以下均为合成样本，不代表公司实际数据，不会发送飞书。')
-    elif mode=='live_test':st.warning('真实数据测试 · 店铺可多选或留空查询全部，最多一年（366 天，含闰年）；刷新完整性、币种和源日期时区待核对。不用于定时巡查、异常恢复或飞书通知。')
-    else:st.info('正式巡查数据 · 只读查询；需要数据库配置与可信刷新凭据。')
+        st.markdown('### Product Profit')
+        st.caption('利润数据巡检与问题定位')
+        sections = list(WORKSPACES.values())
+        page = st.radio('工作区',sections,index=sections.index(WORKSPACES.get(url_page,WORKSPACES['daily'])),
+            key='workspace',on_change=_sync_workspace)
+        st.divider()
+        mode = st.selectbox('数据模式',list(modes),index=list(modes).index(url_mode) if url_mode in modes else 0,
+            format_func=modes.__getitem__,key='workspace_mode',on_change=_sync_mode)
+        with st.expander('数据口径'):
+            st.caption('净销售额已扣除促销。单件总成本 = 基础产品成本 + 改装成本 − 拆件成本。')
+            st.caption('按固定规则排除部分费用类 Main IR 及空值。')
+    if mode=='demo':
+        st.caption('演示数据')
     ai_notice=st.empty()
     store=MonitorStore(os.getenv('PROFIT_STATE_DB','.runtime/monitor.sqlite3'))
     monitor_mode='live' if mode=='live_test' else mode
@@ -499,28 +533,40 @@ def main():
         if not shared_account('read'):
             st.warning('当前账号没有真实巡检数据访问权限。')
             return
-    if mode=='live_test' and page not in {'业务问题定位','利润变化分析'}:
-        st.info('这里展示真实巡查记录和计划。手动测试查询可直接使用；正式巡查执行前仍需确认数据刷新、币种和时区。')
     if page=='巡查概览':
         from bi_check_agent.patrol_ui import render
         if mode=='demo' and st.query_params.get('page')!='daily':
             overview(store,monitor_mode)
-        render(mode)
-        with st.expander('按筛选条件临时检查'):
-            manual_scan(store,mode)
-        if mode!='demo':
-            with st.expander('查看旧版自定义计划的运行记录'):
-                overview(store,monitor_mode)
-    elif page=='业务问题定位':queries(mode)
+        showing_case = render(mode, navigate=_open_workspace)
+        if not showing_case:
+            with st.expander('按筛选条件临时检查'):
+                st.caption('自选日期、规则和范围。结果可用于进一步提问。')
+                manual_scan(store,mode)
+    elif page=='业务问题定位':
+        show_query_scope(mode)
+        queries(mode)
     elif page=='利润变化分析':
+        show_query_scope(mode)
         from bi_check_agent.profit_ui import render
         render(mode,business_filters,_csv,_err)
     elif page=='异常历史':
         from bi_check_agent.patrol_ui import render
-        render(mode,history_only=True)
+        render(mode,history_only=True,navigate=_open_workspace)
         with st.expander('旧版计划异常历史',expanded=bool(st.query_params.get('incident'))):
             history(store,monitor_mode)
     else:
         from bi_check_agent.patrol_ui import operator
         plans(store,monitor_mode,read_only=mode=='live_test' or operator(mode) is None)
+        with st.expander('查看自定义计划的运行记录'):
+            overview(store,monitor_mode)
     render_ai_notice(ai_notice)
+
+
+def show_query_scope(mode):
+    if mode=='live_test':
+        st.caption('真实数据只读查询 · 刷新完整性、源币种和源日期时区待核对。')
+    elif mode=='live':
+        st.caption('正式口径查询 · 按已验证的刷新范围读取。')
+    with st.expander('查看查询口径'):
+        st.caption('净销售额已扣除促销。单件总成本 = 基础产品成本 + 改装成本 − 拆件成本。AI 问答基于筛选后的来源记录。')
+        st.caption('固定排除 SHIPPING FEE、SHIPMENT DISCOUNT、GIFT WRAPPER FEE、PROMOTION DISCOUNT 和 Main IR 空值。')
