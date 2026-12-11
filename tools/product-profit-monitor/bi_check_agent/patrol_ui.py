@@ -1,6 +1,7 @@
 """BA workspace backed by the same daily patrol and reminder ledger as Codex."""
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
+from functools import partial
 from hashlib import sha256
 import getpass
 import json
@@ -133,109 +134,186 @@ def _batch_form(mode_dir, key, cases, expected, actor, ignore):
     else:
         st.session_state.pop(key,None)
         message = f'已忽略 {count} 条提醒。' if ignore else f'已恢复 {count} 条提醒，下一轮巡检按最新证据判断。'
-        st.session_state['daily_action_result'] = message
+        st.toast(message,icon='✅')
         st.rerun()
 
 
+def _inspect_cell(table_key, rows, checked_key, focus_key):
+    selection = st.session_state[table_key]['selection']
+    visible = set(rows)
+    checked = {rows[index] for index in selection['rows'] if 0 <= index < len(rows)}
+    previous = st.session_state.get(checked_key,set())
+    if checked != previous & visible:
+        st.session_state[checked_key] = (previous - visible) | checked
+        clear_batch_selection()
+    if selection['cells']:
+        index, _ = selection['cells'][0]
+        if 0 <= index < len(rows):
+            st.session_state[focus_key] = rows[index]
+
+
+def _keep_evidence_filter(widget_key, saved_key):
+    st.session_state[saved_key] = list(st.session_state[widget_key])
+    clear_batch_selection()
+
+
 def _issue_groups(items, cases, decisions, mode, mode_dir, actor, *, view, ignore):
-    for group in _group_rows(items):
-        rule = group[0]['rule']
-        reasons = Counter(_observed_reason(case) for case in group)
-        leading_reason, count = reasons.most_common(1)[0]
-        summary = leading_reason if len(reasons)==1 else f'{leading_reason} {count} 条，另有 {len(reasons)-1} 类证据'
-        label = f'{_rule(group[0])} · {len(group)} 条 · {summary}'
-        panel_key = f'issues_{mode}_{view}_{rule}'
-        section = st.expander(label,key=panel_key,on_change='rerun')
-        if section.open:
-            with section:
-                if len(reasons)>1:
-                    chosen = st.multiselect('Evidence',list(reasons),key='reason_'+panel_key,
-                        format_func=lambda value:f'{value}（{reasons[value]}）',placeholder='全部核查结果',
-                        on_change=clear_batch_selection)
-                    group = [case for case in group if not chosen or _observed_reason(case) in chosen]
-                _issue_table(group,cases,decisions,mode,mode_dir,actor,view=view,ignore=ignore)
+    groups = {group[0]['rule']:group for group in _group_rows(items)}
+    namespace = f'{mode}_{view}'
+    rule_key = 'rule_'+namespace
+    # Keep the user's rule as counts change, until the rule leaves this view.
+    if st.session_state.get(rule_key) not in groups:
+        st.session_state[rule_key] = next(iter(groups))
+    with st.container(key='patrol-workbench'):
+        records, detail = st.columns([3,2],gap='large')
+        with records:
+            rule = st.selectbox('异常规则',list(groups),key=rule_key,on_change=clear_batch_selection,
+                format_func=lambda value:f'{_rule(groups[value][0])}  ·  {len(groups[value])} 条')
+            group = groups[rule]
+            panel_key = f'{namespace}_{rule}'
+            reasons = Counter(_observed_reason(case) for case in group)
+            reason_key = 'reason_'+panel_key
+            saved_key = 'filter_'+panel_key
+            previous = st.session_state.get(saved_key,[])
+            valid = [value for value in previous if value in reasons]
+            st.session_state[saved_key] = valid
+            if reason_key not in st.session_state or previous != valid:
+                st.session_state[reason_key] = valid
+            chosen = []
+            if len(reasons)>1:
+                chosen = st.multiselect('Evidence',list(reasons),key=reason_key,
+                    format_func=lambda value:f'{value}（{reasons[value]}）',placeholder='全部核查结果',
+                    on_change=_keep_evidence_filter,args=(reason_key,saved_key))
+            else:
+                st.caption(f"Evidence · {next(iter(reasons))}")
+            visible = [case for case in group if not chosen or _observed_reason(case) in chosen]
+            _issue_table(visible,group,cases,decisions,mode_dir,actor,
+                panel_key=panel_key,ignore=ignore,detail=detail)
 
 
-def _issue_table(items, cases, decisions, mode, mode_dir, actor, *, view, ignore):
+def _issue_table(items, group, cases, decisions, mode_dir, actor, *, panel_key, ignore, detail):
     keys = [case['case_id'] for case in items]
-    # Selection indices belong to this exact result set and order.
+    # Indices belong to one table snapshot; across filters retain stable case IDs.
     scope = sha256(json.dumps(keys).encode()).hexdigest()[:12]
-    rule = items[0]['rule']
-    key = f'{mode}_{view}_{rule}_{scope}'
+    key = f'{panel_key}_{scope}'
     transaction = 'batch_'+key
     available = {case_id:cases[case_id] for case_id in keys if case_id in cases}
+    shown_cases = {case['case_id']:case for case in items}
     action = '批量忽略' if ignore else '批量恢复'
     can_edit = bool(actor and ignore is not None and available)
-    frame = _issue_frame(items)
+    checked_key = 'checked_'+panel_key
+    focus_key = 'focus_'+panel_key
+    table_key = 'table_'+key
+    checked = st.session_state.get(checked_key,set()) & {case['case_id'] for case in group}
+    st.session_state[checked_key] = checked
+    selected = [case_id for case_id in available if case_id in checked]
     toolbar = st.container(horizontal=True)
-    event = st.dataframe(frame,key='table_'+key,hide_index=True,height=min(len(items)*35+42,365),
-        on_select='rerun',selection_mode='multi-row' if can_edit else 'single-row')
-    selected = [keys[index] for index in event.selection.rows if 0 <= index < len(keys) and keys[index] in available]
+    st.dataframe(_issue_frame(items),key=table_key,hide_index=True,height=min(len(items)*35+42,420),
+        column_order=['SKU','Order ID','Status','Business Date','Evidence','Marketplace / Store','Reminder','Actual IR'],
+        on_select=partial(_inspect_cell,table_key,keys,checked_key,focus_key),
+        selection_mode=['multi-row','single-cell'] if can_edit else 'single-cell',
+        selection_default={'selection':{'rows':[index for index, case_id in enumerate(keys) if case_id in selected]}})
     with toolbar:
-        if st.button('查看所选证据',disabled=len(selected)!=1,key='detail_'+key):
-            st.query_params['case'] = selected[0]
-            st.rerun()
-        if not can_edit:
-            return
-        chosen = st.button(f'{action}所选（{len(selected)}）',disabled=not selected,key='chosen_'+key)
-        all_rows = st.button(f'{action}当前列表（{len(available)}）',key='all_'+key)
-    if chosen or all_rows:
-        selected_keys = available if all_rows else selected
-        clear_batch_selection()
-        st.session_state[transaction] = {
-            case_id:decisions.get(case_id,{}).get('seq') for case_id in selected_keys
-        }
-    if expected := st.session_state.get(transaction):
-        _batch_form(mode_dir,transaction,available,expected,actor,ignore)
+        if can_edit:
+            chosen = st.button(f'{action}所选（{len(selected)}）',type='primary',
+                disabled=not selected,key='chosen_'+key)
+            all_rows = st.button(f'{action}当前列表（{len(available)}）',key='all_'+key)
+            if chosen or all_rows:
+                selected_keys = available if all_rows else selected
+                clear_batch_selection()
+                st.session_state[transaction] = {
+                    case_id:decisions.get(case_id,{}).get('seq') for case_id in selected_keys
+                }
+    with detail, st.container(border=True,key='patrol-evidence'):
+        if can_edit and (expected := st.session_state.get(transaction)):
+            _batch_form(mode_dir,transaction,available,expected,actor,ignore)
+        elif (case_id := st.session_state.get(focus_key)) in shown_cases:
+            _detail(mode_dir,available.get(case_id,shown_cases[case_id]),decisions.get(case_id),
+                actor if case_id in available else None,inline=True)
+        else:
+            st.subheader('核查依据')
+            st.caption('点击列表中的 SKU 或任意数据单元格查看。')
 
 
-def _report_summary(report, reminders, active_count):
-    with st.container(border=True,key='patrol-summary'):
-        if not report:
-            st.subheader('暂无可查看的巡检结果')
-            st.write('运行一次巡检后，这里会显示检查结果和需要跟进的问题。')
-            return
-        state = STATUS_LABELS.get(report['status'],report['status'])
-        st.subheader(state)
-        st.caption(f"业务日 {report['window']['start']} · 运行于 {_stamp(report['checked_at'])}")
-        recent, active = st.columns(2)
-        recent.metric('本轮提醒',len(reminders['items']) if reminders is not None else '待生成')
-        active.metric('待跟进问题',active_count if active_count is not None else '待核对')
-        if not report['query_succeeded']:
-            st.error(report['error']['message'])
-            prior = report.get('previous_successful_window')
-            if prior:
-                st.caption(f"上一次主查询成功的业务日为 {prior['start']}。")
-
-
-def _report_coverage(report, reminders, health):
-    coverage = report.get('history_review') or {}
+def _check_statuses(report, reminders, health):
     changes = reminders.get('health_changes',{}) if reminders else {}
     statuses = {**health, 'main_query':'ok' if report['query_succeeded'] else 'failed'}
     for key, change in changes.items():
         statuses[key] = change.get('current') if isinstance(change,dict) else change
+    return {key:statuses[key] for key in HEALTH_LABELS if statuses.get(key)}
+
+
+def _report_summary(report, reminders, pending, statuses, checks_key, reminders_key):
+    st.caption(f"业务日 {report['window']['start']}　 最近运行 {_stamp(report['checked_at'])}")
+    issues = [f'{HEALTH_LABELS[key]}{STATUS_LABELS[status]}' for key,status in statuses.items()
+              if status in {'failed','unavailable','incomplete'}]
+    with st.container(border=True,key='patrol-summary'):
+        alert, queue = st.columns([3,2],gap='medium')
+        with alert:
+            st.subheader('本轮检查')
+            summary = '、'.join(issues) or STATUS_LABELS.get(report['status'],report['status'])
+            st.markdown(f'**{summary}**' if not issues else f':orange[**{summary}**]')
+            if st.button('查看检查详情' if not st.session_state.get(checks_key) else '收起检查详情',
+                         key=checks_key+'_button'):
+                st.session_state[checks_key] = not st.session_state.get(checks_key,False)
+                st.rerun()
+        with queue:
+            st.subheader('待跟进问题')
+            if pending is None:
+                st.write('待跟进记录读取失败')
+            else:
+                group_count = len({case['rule'] for case in pending})
+                st.markdown(f'**{len(pending)} 条**，涉及 {group_count} 类规则' if pending else '没有待跟进问题')
+            with st.container(horizontal=True,vertical_alignment='center'):
+                if st.session_state.get(reminders_key)=='本轮提醒':
+                    if st.button('查看待跟进',key=reminders_key+'_shortcut'):
+                        st.session_state[reminders_key] = '待跟进'
+                        clear_batch_selection()
+                        st.rerun()
+                elif pending:
+                    st.html('<a class="patrol-jump" href="#patrol-issues">查看待跟进</a>')
+                if reminders is not None:
+                    st.caption(f"本轮提醒 {len(reminders['items'])} 条")
+
+
+def _report_coverage(report, statuses, expanded):
+    coverage = report.get('history_review') or {}
     st.write('　·　'.join(
-        f"**{label}** {STATUS_LABELS.get(statuses[key],statuses[key])}"
-        for key, label in HEALTH_LABELS.items() if statuses.get(key)
+        f"**{HEALTH_LABELS[key]}** {STATUS_LABELS.get(status,status)}"
+        for key, status in statuses.items()
     ))
-    with st.expander('检查详情'):
-        if coverage.get('error'):
-            st.error(coverage['error'])
-        for label, key in [('历史报告缺失','unavailable_report_days'),('复查失败','failed_event_days'),
-                           ('成本证据不完整','cost_evidence_incomplete_days'),('已复查日期','checked_event_days')]:
-            dates = coverage.get(key,[])
-            st.write(f"{label} · {'、'.join(dates) if dates else '无记录'}")
-        report_limitations = report.get('limitations',[])
-        for entry in report_limitations:
-            st.caption(entry)
-        life = report.get('lifecycle_review') or {}
-        for key, label in [('sales','创建日销售'), ('cost','实际出库日成本')]:
-            section = life.get(key)
-            if section:
-                st.write(f"{label} · 查到 {section['candidate_lines']} 个候选订单行，实际检查 {section['evaluated_lines']} 个订单行")
-        ad = report.get('advertising_observation') or {}
-        if ad:
-            st.caption('广告结果为订单日期下的经营观察，同日账面销售用于对照。')
+    if expanded:
+        with st.container(border=True,key='patrol-checks'):
+            _coverage_details(report,coverage)
+
+
+def _coverage_details(report, coverage):
+    st.subheader('检查详情')
+    if not report['query_succeeded']:
+        st.error(report['error']['message'])
+        prior = report.get('previous_successful_window')
+        if prior:
+            st.caption(f"上一次主查询成功的业务日为 {prior['start']}。")
+    diagnostics = report.get('diagnostics') or {}
+    if diagnostics.get('source_error'):
+        st.write('**补充核查**')
+        st.write(diagnostics['source_error'])
+    if coverage.get('error'):
+        st.error(coverage['error'])
+    for label, key in [('历史报告缺失','unavailable_report_days'),('复查失败','failed_event_days'),
+                       ('成本证据不完整','cost_evidence_incomplete_days'),('已复查日期','checked_event_days')]:
+        dates = coverage.get(key,[])
+        if dates:
+            st.write(f"{label} · {'、'.join(dates)}")
+    for entry in report.get('limitations',[]):
+        st.caption(entry)
+    life = report.get('lifecycle_review') or {}
+    for key, label in [('sales','创建日销售'), ('cost','实际出库日成本')]:
+        if section := life.get(key):
+            st.write(f"{label} · 检查 {section['evaluated_lines']} 个订单行／{section['candidate_lines']} 个候选")
+    if ad := report.get('advertising_observation'):
+        with st.expander('广告观察'):
+            st.caption('同日账面销售用于对照。')
             st.json(ad)
 
 
@@ -256,17 +334,25 @@ def _next_step(case):
     return '核对订单数量、净销售额和履约状态，再确认销售补齐任务的处理记录。'
 
 
-def _detail(mode_dir, case, decision, actor):
+def _detail(mode_dir, case, decision, actor, *, inline=False):
     case_id = case['case_id']
-    st.title(_rule(case))
-    st.caption(' · '.join(filter(None,[_channel(case),case['sku'] or case.get('actual_ir'),case['event_day']])))
+    if inline:
+        st.subheader('核查依据')
+        st.write(f'**{_rule(case)}**')
+    else:
+        st.title(_rule(case))
+    st.caption(' · '.join(filter(None,[_channel(case),case['event_day']])))
+    if sku := case['sku'] or case.get('actual_ir'):
+        st.write('**SKU**')
+        st.text(sku)
     st.write('**Order ID**')
     st.text(_orders(case) or '待核实')
     reference = case.get('order_reference_basis')
     if reference in {'current_group','last_known'}:
         st.caption('订单号来自本次分组匹配。' if reference=='current_group' else '订单号来自上次记录，本次未核实。')
-    with st.container(border=True):
-        st.subheader('核查依据')
+    with st.container(border=not inline):
+        if not inline:
+            st.subheader('核查依据')
         st.write(patrol_tracking.STATE_LABELS[case['state']])
         evidence = patrol_tracking.EVIDENCE_LABELS.get(case['reason'])
         if evidence and evidence!=patrol_tracking.STATE_LABELS[case['state']]:
@@ -283,7 +369,15 @@ def _detail(mode_dir, case, decision, actor):
             st.write(next_step)
             if case['rule']=='zero_sales_with_units' and case['state']=='open':
                 st.caption('已知是 Amazon 换货单时，可继续核对原单、关联换货单及退货退款。')
-    st.subheader('提醒管理')
+    reminder_details = st.expander('管理单条提醒') if inline else st.container()
+    with reminder_details:
+        _manage_reminder(mode_dir,case,decision,actor,inline=inline)
+
+
+def _manage_reminder(mode_dir, case, decision, actor, *, inline):
+    case_id = case['case_id']
+    if not inline:
+        st.subheader('提醒管理')
     st.caption('忽略会暂停这一项的网页和 Codex 提醒。后续复查和操作记录会保留。')
     if case['identity_kind']=='legacy_group':
         st.caption('这条旧记录按业务日和原分组复查。此操作涵盖当前已匹配的疑点，新发现的订单行仍会提醒。')
@@ -375,11 +469,11 @@ def _manual_run(mode_dir, output, actor, *, first_run):
                 progress.empty()
 
 
-def _reminder_board(reminders, cases, decisions, mode, mode_dir, actor):
+def _reminder_board(reminders, pending, cases, decisions, mode, mode_dir, actor, tabs_key):
     current = reminders['items'] if reminders else []
-    pending = _matching_cases(cases,decisions,'待跟进','')
-    views = [('本轮提醒',current),('待跟进',pending)]
-    tabs = st.tabs([label for label,_ in views],key='daily_views_'+mode,on_change=clear_batch_selection)
+    views = [('待跟进',pending),('本轮提醒',current)]
+    st.subheader('异常处理',anchor='patrol-issues')
+    tabs = st.tabs([label for label,_ in views],key=tabs_key,on_change=clear_batch_selection)
     for (label,items), tab in zip(views,tabs):
         if not tab.open:
             continue
@@ -388,6 +482,8 @@ def _reminder_board(reminders, cases, decisions, mode, mode_dir, actor):
                 _issue_groups(items,cases,decisions,mode,mode_dir,actor,view=label,ignore=True)
             elif label=='本轮提醒' and reminders is None:
                 st.caption('运行巡检后可查看本轮提醒。')
+            elif items is None:
+                st.caption('待跟进记录暂时不可用。')
             else:
                 st.caption('本轮没有提醒。' if label=='本轮提醒' else '没有待跟进的疑点。')
 
@@ -426,7 +522,6 @@ def render(mode, *, navigate, history_only=False):
             st.error('历史记录读取失败。请刷新后重试。')
         return False
 
-    st.header('巡检概览')
     if not history_readable:
         st.error('历史问题或提醒记录读取失败。请刷新后重试。')
     elif selected:
@@ -448,18 +543,24 @@ def render(mode, *, navigate, history_only=False):
     except (ValueError,OSError,KeyError,TypeError):
         report = None
         st.error('最近巡检报告读取失败。请重新运行巡检。')
-    active_count = len(_matching_cases(cases,decisions,'待跟进','')) if history_readable else None
-    _report_summary(report,reminders,active_count)
+    pending = _matching_cases(cases,decisions,'待跟进','') if history_readable else None
+    tabs_key = 'daily_views_'+mode
     if report:
-        with st.container(horizontal=True,gap='small'):
-            st.button('定位业务问题',on_click=navigate,args=('query',))
-            _manual_run(mode_dir,output,actor,first_run=False)
         health = state.get('health',{}) if state.get('last_run_at')==report['checked_at'] else {}
-        _report_coverage(report,reminders,health)
-        _reminder_board(reminders,cases,decisions,mode,mode_dir,actor)
+        statuses = _check_statuses(report,reminders,health)
+        checks_key = 'patrol_checks_'+mode
+        report_title, run = st.columns([3,1],vertical_alignment='center')
+        report_title.header('巡检概览')
+        with run:
+            _manual_run(mode_dir,output,actor,first_run=False)
+        _report_summary(report,reminders,pending,statuses,checks_key,tabs_key)
+        _report_coverage(report,statuses,st.session_state.get(checks_key,False))
+        _reminder_board(reminders,pending,cases,decisions,mode,mode_dir,actor,tabs_key)
         if cases:
             st.button('查看全部历史问题',on_click=navigate,args=('history',))
     else:
+        st.header('巡检概览')
+        st.info('尚无可查看的巡检结果。请选择业务日运行巡检。')
         _manual_run(mode_dir,output,actor,first_run=True)
         st.button('定位业务问题',on_click=navigate,args=('query',))
         if cases:

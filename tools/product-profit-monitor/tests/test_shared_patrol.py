@@ -214,7 +214,12 @@ def test_real_patrol_home_opens_evidence_and_history_without_choosing_twice(tmp_
     app.query_params.update({'mode':'live','page':'daily'})
     app.run()
     assert not app.exception and not app.error
-    assert [metric.value for metric in app.metric[:2]]==['1','1']
+    assert any('**1 条**，涉及 1 类规则' in item.value for item in app.markdown)
+    assert any('本轮提醒 1 条' in item.value for item in app.caption)
+    assert app.session_state['daily_views_live']=='待跟进'
+    assert any(button.label=='批量忽略当前列表（1）' for button in app.button)
+    next(b for b in app.button if b.label=='查看检查详情').click().run()
+    assert any(heading.value=='检查详情' for heading in app.subheader)
     app.query_params['case'] = key
     app.run()
     assert not app.exception

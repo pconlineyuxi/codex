@@ -502,16 +502,23 @@ def main():
     st.set_page_config(page_title='Product Profit · 数据巡检',page_icon='🔎',layout='wide',initial_sidebar_state='collapsed')
     st.markdown("""<style>
     .stApp {background:var(--secondary-background-color)}
-    .block-container {padding-top:1.4rem;max-width:1320px}
+    .block-container {padding-top:3.5rem;max-width:1320px}
     .st-key-workspace [role="tablist"] {gap:.7rem;overflow-x:auto}
     .st-key-workspace [role="tab"] {min-height:2.65rem;flex-shrink:0;padding:0 .5rem}
     .st-key-workspace [role="tab"][aria-selected="true"] {font-weight:650}
     .st-key-workspace [data-testid="stTabPanel"] {padding-top:.7rem}
-    .st-key-patrol-summary {background:var(--background-color)}
     [data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"] {display:none}
-    .st-key-patrol-summary [data-testid="stMetric"] {padding:.45rem 0}
-    .st-key-patrol-summary [data-testid="stMetricValue"] {font-variant-numeric:tabular-nums}
-    .st-key-patrol-summary h2 {padding-top:0}
+    .st-key-patrol-summary, .st-key-patrol-evidence {background:var(--background-color)}
+    .st-key-patrol-summary {border-top:3px solid #527b85}
+    .st-key-patrol-summary h3, .st-key-patrol-evidence h3 {font-size:1rem;padding-top:0}
+    .st-key-patrol-summary strong {font-size:1.15rem}
+    .st-key-patrol-summary .patrol-jump {display:inline-flex;align-items:center;padding:0.45rem 0.7rem;
+        border:1px solid color-mix(in srgb,var(--text-color) 20%,transparent);border-radius:0.5rem;
+        color:var(--text-color);font-weight:600;text-decoration:none}
+    .st-key-patrol-summary .patrol-jump:hover {border-color:var(--primary-color)}
+    .st-key-patrol-evidence {border-left:3px solid #527b85;min-height:8rem}
+    .st-key-patrol-evidence [data-testid="stText"] * {overflow-wrap:anywhere;white-space:pre-wrap}
+    #patrol-issues {scroll-margin-top:4rem}
     </style>""",unsafe_allow_html=True)
     modes = {'demo':'演示数据','live_test':'真实数据测试（只读）','live':'正式巡查数据（只读）'}
     url_mode = st.query_params.get('mode','demo')
