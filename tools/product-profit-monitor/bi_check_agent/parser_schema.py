@@ -53,13 +53,14 @@ def default_parser_result() -> dict[str, Any]:
         "source": "fallback",
         "ai_status": "not_used",
         "ai_error_code": None,
+        "invalid_time_range": False,
     }
 
 
 def dedupe(values: list[Any]) -> list[str]:
     result, seen = [], set()
-    for value in values or []:
-        if value is None:
+    for value in values if isinstance(values,(list,tuple)) else ():
+        if value is None or not isinstance(value,(str,int,float)):
             continue
         cleaned = str(value).strip()
         if not cleaned:
@@ -96,7 +97,9 @@ def sanitize_parser_result(raw: dict[str, Any] | None) -> dict[str, Any]:
             result[field] = merged
 
     dims = []
-    for value in result.get("aggregation_dimensions") or []:
+    result["warnings"] = dedupe(result["warnings"])
+    result["unresolved_terms"] = dedupe(result["unresolved_terms"])
+    for value in dedupe(result.get("aggregation_dimensions")):
         dim = normalize_dimension(value)
         if dim and dim not in dims:
             dims.append(dim)
@@ -106,7 +109,7 @@ def sanitize_parser_result(raw: dict[str, Any] | None) -> dict[str, Any]:
     result["aggregation_dimensions"] = dims
 
     rules = []
-    for value in result.get("anomaly_rules") or []:
+    for value in dedupe(result.get("anomaly_rules")):
         rule = str(value).strip().lower()
         if rule in ANOMALY_RULES and rule not in rules:
             rules.append(rule)
@@ -123,8 +126,7 @@ def sanitize_parser_result(raw: dict[str, Any] | None) -> dict[str, Any]:
     for field in FILTER_FIELDS:
         result[field] = dedupe(result.get(field, []))
         result["filters"][field] = result[field]
-    if result.get("start_date") and result.get("end_date"):
-        result["parsed"] = True
+    result["parsed"] = bool(result.get("start_date") and result.get("end_date") and not result["invalid_time_range"])
     for key in ["warnings", "notes", "unresolved_terms", "missing_required_fields"]:
         result[key] = dedupe(result.get(key, []))
     return result

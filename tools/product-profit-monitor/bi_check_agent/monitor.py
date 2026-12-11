@@ -266,6 +266,8 @@ class MonitorStore:
                             item['verification_note']='本次对象未覆盖或条件尚未核实，保留待核查状态。'
                             db.execute('UPDATE incidents SET body=? WHERE id=?',(_json(item),row['id']))
                             continue
+                    item.pop('verification_status',None)
+                    item.pop('verification_note',None)
                     item.update(status='recovered', last_seen=now, run_id=run_id, rule_source_version=source_version, policy_version=policy_version, evidence={**item['evidence'], 'run_id': run_id})
                     record = {'type': 'recovered', 'run_id': run_id, 'incident_id': row['id'], 'at': now, 'window_start': window_start, 'window_end': window_end}
                     events.append(record)

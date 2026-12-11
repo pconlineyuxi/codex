@@ -32,7 +32,9 @@ def validate_claims(content,evidence):
     # The source population must be analyzed; a diagnosis reference is additional evidence.
     if not any(key in citations and 'periods' in item for key,item in items.items()) or citations-set(items):
         raise ValueError('missing or invalid evidence citation')
-    allowed=numbers([items[key] for key in citations])
+    # Echoed tool arguments (including user/LLM supplied filter values and
+    # result limits) are not measured facts.
+    allowed=numbers([{k:v for k,v in items[key].items() if k!='request'} for key in citations])
     allowed.extend(numbers(evidence.get('periods',{})))
     text=CITATION.sub('',content)
     text=re.sub(r'(?m)^\s*(?:\*\*)?\d+[.)、）]\s*','',text)

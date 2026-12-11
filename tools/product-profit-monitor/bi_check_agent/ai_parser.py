@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import os
 import re
+from datetime import date
 from typing import Any
 
 from bi_check_agent.ai_errors import failure_detail as _ai_failure_detail
-from bi_check_agent.parser_rules import fallback_parse, parse_time_range, today_est
+from bi_check_agent import parser_rules
+from bi_check_agent.parser_rules import EXPLICIT_DAY, fallback_parse
 from bi_check_agent.parser_schema import (
     ALLOWED_AGGREGATION_DIMENSIONS,
     ANOMALY_RULES,
@@ -15,6 +17,10 @@ from bi_check_agent.parser_schema import (
     default_parser_result,
     sanitize_parser_result,
 )
+
+
+def today_est():
+    return parser_rules.today_est()
 
 
 def _clean_json_dict(value: Any) -> dict[str, Any]:
@@ -38,15 +44,21 @@ def _clean_json_dict(value: Any) -> dict[str, Any]:
     return {}
 
 
-def _merge_rule_overrides(description: str, parsed: dict[str, Any]) -> dict[str, Any]:
-    rule_result = fallback_parse(description)
-    parsed_range = parse_time_range(description)
-    if parsed_range:
-        start, end, source_text, display_label, note = parsed_range
-        parsed["start_date"] = start.isoformat()
-        parsed["end_date"] = end.isoformat()
-        parsed.setdefault("time_range", {}).update({"start_date": start.isoformat(), "end_date": end.isoformat(), "timezone": "America/New_York", "boundary": "left_closed_right_open", "source_text": source_text, "display_label": display_label})
-        parsed.setdefault("notes", []).append(note)
+def _merge_rule_overrides(description: str, parsed: dict[str, Any], today: date | None = None) -> dict[str, Any]:
+    rule_result = fallback_parse(description,today)
+    if rule_result["parsed"]:
+        parsed.update(start_date=rule_result["start_date"],end_date=rule_result["end_date"],
+                      time_range=rule_result["time_range"])
+    elif rule_result["invalid_time_range"]:
+        parsed.update(start_date=None,end_date=None,time_range=rule_result["time_range"],invalid_time_range=True)
+    elif parsed.get("start_date") or parsed.get("end_date"):
+        try:
+            span = (date.fromisoformat(parsed["end_date"])-date.fromisoformat(parsed["start_date"])).days
+            if not 1 <= span <= 366:
+                raise ValueError('invalid date span')
+        except (KeyError,TypeError,ValueError):
+            parsed.update(start_date=None,end_date=None,time_range=rule_result["time_range"],invalid_time_range=True)
+            parsed.setdefault("warnings",[]).append('模型未能识别有效日期范围。请重新选择开始和结束日期。')
     if rule_result.get("aggregation_dimensions") and (
         rule_result.get("aggregation_dimensions_source") == "user_specified"
         or not parsed.get("aggregation_dimensions")
@@ -59,6 +71,13 @@ def _merge_rule_overrides(description: str, parsed: dict[str, Any]) -> dict[str,
     for field in FILTER_FIELDS:
         values = list(parsed.get(field) or [])
         rule_values = list(rule_result.get(field) or [])
+        if field in {'sku','ir','main_ir','order_id','store'}:
+            values = [value for value in values if not EXPLICIT_DAY.fullmatch(str(value))]
+        if field == 'marketplace' and rule_values:
+            values = [v for v in values if not any(
+                other.lower().startswith(v.lower()+' ') or other.lower()=='neweggbusiness' and v.lower()=='newegg'
+                for other in rule_values if other.lower()!=v.lower()
+            )]
         merged = values + [v for v in rule_values if str(v).lower() not in {str(x).lower() for x in values}]
         parsed[field] = merged
         parsed.setdefault("filters", {})[field] = merged
@@ -88,8 +107,9 @@ def _merge_rule_overrides(description: str, parsed: dict[str, Any]) -> dict[str,
 def ai_parse(description: str) -> dict[str, Any]:
     api_key = os.getenv("OPENAI_API_KEY")
     model = os.getenv("OPENAI_MODEL", "gpt-5.4")
+    today = today_est()
     if not api_key:
-        fallback = fallback_parse(description)
+        fallback = fallback_parse(description,today)
         fallback['ai_status'] = 'not_configured'
         fallback['warnings'].append('尚未配置模型 API Key，当前使用本地规则解析；请核对草稿。')
         return fallback
@@ -101,7 +121,7 @@ Do not write SQL. Do not calculate metrics. Do not invent filters or anomaly rul
 
 Hard rules:
 - intent/query_mode is data_query for normal data lookup and data_anomaly_query only when the user explicitly asks for anomalies/problems or names an anomaly rule; data_domain is product_profit.
-- Timezone is America/New_York. Current local date is {today_est().isoformat()}.
+- Timezone is America/New_York. Current local date is {today.isoformat()}.
 - Resolve relative dates against this current date, never your training cutoff or example data.
 - 今年/this year means the current calendar year, 去年/last year means the preceding calendar year.
 - 今年截至目前/year to date starts January 1 and ends tomorrow (exclusive).
@@ -159,9 +179,9 @@ Return this JSON shape:
         merged["source"] = "openai_with_rule_validation_v20"
         merged['ai_status'] = 'succeeded'
         merged['ai_error_code'] = None
-        return sanitize_parser_result(_merge_rule_overrides(description, merged))
+        return sanitize_parser_result(_merge_rule_overrides(description, sanitize_parser_result(merged),today))
     except Exception as exc:
-        fallback = fallback_parse(description)
+        fallback = fallback_parse(description,today)
         fallback["source"] = "fallback_after_ai_error_v20"
         code, message = _ai_failure_detail(exc)
         fallback['ai_status'] = 'failed'
@@ -176,6 +196,8 @@ def parse_business_description(description: str) -> dict[str, Any]:
         result["missing_required_fields"] = ["description"]
         result["notes"].append("请输入自然语言查询描述。")
         return sanitize_parser_result(result)
+    if len(description)>4000:
+        raise ValueError('业务问题过长，请控制在 4000 字以内。')
     result=ai_parse(description)
     for field in ['has_product_cost','has_sale_price']:
         m=re.search(rf'{field}\s*(?:=|为|是)\s*(true|false|是|否)',description,re.I)

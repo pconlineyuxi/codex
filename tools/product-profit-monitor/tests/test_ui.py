@@ -209,3 +209,20 @@ def test_editing_question_invalidates_draft_and_scope_confirmation(tmp_path,monk
     button('解析为查询草稿').click().run()
     assert str(next(d for d in app.date_input if d.label=='开始日期').value)=='2026-12-01'
     assert button('执行查询与检查').disabled
+
+
+def test_invalid_date_draft_requires_real_dates_even_after_confirmation(tmp_path,monkeypatch):
+    from pathlib import Path
+    from bi_check_agent import ui
+    from bi_check_agent.parser_rules import fallback_parse
+    monkeypatch.setenv('PROFIT_STATE_DB',str(tmp_path/'state.sqlite3'))
+    monkeypatch.setattr(ui,'parse_business_description',fallback_parse)
+    app=AppTest.from_file(str(Path(__file__).resolve().parents[1]/'app.py'))
+    app.query_params['page']='query'
+    app.run()
+    next(t for t in app.text_area if t.label=='业务问题').set_value('查 2026-02-30').run()
+    next(b for b in app.button if b.label=='解析为查询草稿').click().run()
+    next(c for c in app.checkbox if c.label=='我已核对查询日期、业务范围和检查规则').check().run()
+    assert not app.exception
+    assert all(widget.value is None for widget in app.date_input)
+    assert next(b for b in app.button if b.label=='执行查询与检查').disabled

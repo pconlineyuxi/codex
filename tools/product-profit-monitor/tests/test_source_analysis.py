@@ -75,3 +75,39 @@ def test_absent_group_is_not_assumed_zero():
     absent=next(r for r in result['comparison']['rows'] if r['sku']=='SKU-0002')
     assert absent['presence']=='left_only'
     assert absent['shipping_fee__sum__change'] is None
+
+
+def test_ad_placeholders_do_not_reduce_unit_cost_or_count_as_missing_orders():
+    snap=snapshot(3)
+    frame=snap['_source_frames']['current']
+    frame.loc[1,['type','product_cost_unit']]=['ad_daily',0.]
+    frame.loc[0,'product_cost_unit']=50.
+    frame.loc[2,'product_cost_unit']=60.
+    result=analyze(snap,{'period':'current','measures':[{'field':'product_cost_unit','statistic':'mean'}]})['periods']['current']['rows'][0]
+    assert result['source_record_count']==3
+    assert result['product_cost_unit__mean']==55
+    assert result['product_cost_unit__applicable_count']==2
+    assert result['product_cost_unit__missing_count']==0
+    frame.loc[2,'product_cost_unit']=None
+    result=analyze(snap,{'period':'current','measures':[{'field':'product_cost_unit','statistic':'mean'}]})['periods']['current']['rows'][0]
+    assert result['product_cost_unit__mean'] is None
+    assert result['product_cost_unit__missing_count']==1
+
+
+def test_source_date_equality_and_numeric_in():
+    snap=snapshot(3)
+    snap['_source_frames']['current']['date_order']=pd.to_datetime(['2026-12-10 01:00','2026-12-10 01:00','2026-12-11 01:00'])
+    result=analyze(snap,{'period':'current','filters':[
+        {'field':'date_order','operator':'eq','value':'2026-12-10T01:00:00'},
+        {'field':'shipping_fee','operator':'in','value':[0,1]},
+    ]})['periods']['current']
+    assert result['matched_record_count']==2
+
+
+def test_answer_cannot_cite_requested_filter_value_as_observed_number():
+    from bi_check_agent.answer_validation import validate_claims
+    evidence={'source_analyses':[{'evidence_id':'source-a-1','request':{'filters':[{'value':99999}]},
+        'periods':{'current':{'source_record_count':4,'matched_record_count':0}}}]}
+    validate_claims('本期 4 条源记录，符合条件 0 条。[source-a-1]',evidence)
+    with pytest.raises(ValueError,match='unsupported numeric claim'):
+        validate_claims('发现 99999 条。[source-a-1]',evidence)

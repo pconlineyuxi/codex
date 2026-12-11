@@ -15,13 +15,14 @@ BUSINESS = ['type','date_order','day','week','month','market_place','store','sku
 ADDITIVE = ['gross_sales','promo_cost','sales','units','order_cost_total','commission','ad_spend','shipping_fee','profit']
 UNIT = ['raw_promotion','product_cost_unit','hardware_cost','removed_hardware','unit_cost','shipping_ratio','unit_shipping_fee','net_unit_sales']
 COLUMNS = BUSINESS + ADDITIVE + UNIT
+DATE_FIELDS = {'date_order','day','week','month'}
 
 
 class Condition(BaseModel):
     model_config = ConfigDict(extra='forbid')
     field: str
     operator: Literal['eq','ne','in','gt','gte','lt','lte','is_null','not_null','contains']
-    value: str | float | bool | list[str] | None = None
+    value: str | float | bool | list[str | float | bool] | None = None
 
 
 class Measure(BaseModel):
@@ -72,6 +73,8 @@ def prepare(frame):
     d['shipping_ratio'] = d['shipping_fee']/d['sales'].replace(0,np.nan)
     d['unit_shipping_fee'] = d['shipping_fee']/d['units'].replace(0,np.nan)
     d['net_unit_sales'] = d['sales']/d['units'].replace(0,np.nan)
+    # The source zeros on advertising rows are structural placeholders.
+    d.loc[d['type'].eq('ad_daily').fillna(False),UNIT] = pd.NA
     return d
 
 
@@ -80,9 +83,13 @@ def apply_filters(frame, conditions):
     for condition in conditions:
         col = result[condition.field]
         value = condition.value
-        if condition.field in ADDITIVE+UNIT and condition.operator in {'eq','ne','in'}:
-            try: value=[float(v) for v in value] if isinstance(value,list) else float(value)
-            except (TypeError,ValueError): raise ValueError('数值筛选需要数字。') from None
+        if condition.operator not in {'is_null','not_null','contains'}:
+            if condition.field in ADDITIVE+UNIT:
+                try: value=[float(v) for v in value] if isinstance(value,list) else float(value)
+                except (TypeError,ValueError): raise ValueError('数值筛选需要数字。') from None
+            elif condition.field in DATE_FIELDS:
+                col=pd.to_datetime(col,errors='coerce',utc=True)
+                value=pd.to_datetime(value,utc=True)
         if condition.operator=='is_null': mask=col.isna()
         elif condition.operator=='not_null': mask=col.notna()
         elif condition.operator=='in':
@@ -90,14 +97,8 @@ def apply_filters(frame, conditions):
             mask=col.isin(value)
         elif condition.operator=='contains': mask=col.astype('string').str.contains(str(value),regex=False,na=False)
         elif condition.operator in {'gt','gte','lt','lte'}:
-            if condition.field in ADDITIVE+UNIT:
-                col=pd.to_numeric(col,errors='coerce')
-                try:value=float(value)
-                except (TypeError,ValueError):raise ValueError('数值筛选需要数字。') from None
-            elif condition.field in {'date_order','day','week','month'}:
-                col=pd.to_datetime(col,errors='coerce',utc=True)
-                value=pd.to_datetime(value,utc=True)
-            else:raise ValueError('大小比较只支持数值或日期字段。')
+            if condition.field not in ADDITIVE+UNIT and condition.field not in DATE_FIELDS:
+                raise ValueError('大小比较只支持数值或日期字段。')
             mask={'gt':col.gt,'gte':col.ge,'lt':col.lt,'lte':col.le}[condition.operator](value)
         elif condition.operator=='eq': mask=col.eq(value)
         else: mask=col.ne(value) & col.notna()
@@ -122,8 +123,12 @@ def grouped_statistics(selected, request):
         row=dict(zip(request.group_by,keys))
         row['source_record_count']=len(group)
         for measure in request.measures:
-            row[measure.field+'__'+measure.statistic]=statistic(group[measure.field],measure.statistic)
-            row[measure.field+'__missing_count']=int(group[measure.field].isna().sum())
+            applicable = group.loc[~group['type'].eq('ad_daily').fillna(False)] if measure.field in UNIT else group
+            values = applicable[measure.field]
+            row[measure.field+'__'+measure.statistic]=statistic(values,measure.statistic)
+            row[measure.field+'__missing_count']=int(values.isna().sum())
+            if measure.field in UNIT:
+                row[measure.field+'__applicable_count']=len(values)
         # Derived metrics are computed here, not invented in the model's prose.
         for name,numerator,denominator in [('ad_sales_ratio','ad_spend','sales'),('shipping_sales_ratio','shipping_fee','sales'),('weighted_unit_cost','order_cost_total','units'),('net_sales_per_unit','sales','units')]:
             a,b=row.get(numerator+'__sum'),row.get(denominator+'__sum')
@@ -147,6 +152,7 @@ def analyze(snapshot, arguments):
     evidence={'operation':request.operation,'request':request.model_dump(mode='json'),'periods':{},
               'notes':['所有统计先遍历本次筛选范围内的全部源记录，再应用本次追问条件；返回条数上限只限制展示，不限制参与计算的源数据。',
                        'source_record_count 是来源记录数，不是订单数；包含 order 与 ad_daily。广告应按平台/店铺/SKU/日期分析，不能归到单个订单。',
+                       '订单专属的单位指标统计和缺失数只计算适用记录；__applicable_count 是适用条数。',
                        '存在缺失值的数值统计返回 null，同时报告缺失数。mean 是来源行算术平均，不是销量加权平均；net_unit_sales 是销售额/数量推导值，不是原始 price_unit。']}
     for period in periods:
         d=prepare(frames[period])

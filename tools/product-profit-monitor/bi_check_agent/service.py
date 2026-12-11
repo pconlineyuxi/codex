@@ -34,13 +34,15 @@ def _contract(start, end):
         data = json.loads(Path(path).read_text())
         refreshed = datetime.fromisoformat(data['refreshed_at'].replace('Z', '+00:00'))
         age = (datetime.now(timezone.utc) - refreshed).total_seconds()
-        assert data['status'] == 'complete' and data['snapshot_id']
-        assert data['source'] == 'bi.ba_mv_profit_order_line_and_ad_info'
-        assert date.fromisoformat(data['coverage_start']) <= start
-        assert date.fromisoformat(data['coverage_end']) >= end
-        assert data['timezone'] == 'America/New_York'
-        assert data['currency'] and data['currency_normalized'] is True
-        assert 0 <= age <= int(os.getenv('PROFIT_READY_MAX_AGE_SECONDS', '129600'))
+        if not (data['status'] == 'complete' and isinstance(data['snapshot_id'],str) and data['snapshot_id'].strip()
+                and data['source'] == 'bi.ba_mv_profit_order_line_and_ad_info'
+                and date.fromisoformat(data['coverage_start']) <= start
+                and date.fromisoformat(data['coverage_end']) >= end
+                and data['timezone'] == 'America/New_York'
+                and isinstance(data['currency'],str) and data['currency'].strip()
+                and data['currency_normalized'] is True
+                and 0 <= age <= int(os.getenv('PROFIT_READY_MAX_AGE_SECONDS','129600'))):
+            raise ValueError('Invalid refresh manifest')
     except Exception:
         raise RuntimeError('无法确认数据就绪：刷新凭据缺失、过期或未覆盖查询窗口。') from None
     return data
@@ -80,7 +82,7 @@ def demo_rows(req):
         nulls=any(str(x).upper() in {'NULL','<NULL>'} for x in values)
         normal=[x for x in values if str(x).upper() not in {'NULL','<NULL>'}]
         mask=d[column].isin(normal) | (d[column].isna() if nulls else False)
-        if spec['operator']=='not_in': mask=~mask
+        if spec['operator']=='not_in': mask=~mask & d[column].notna()
         d=d[mask]
     d['unit_cost']=d.product_cost_unit+d.hardware_cost-d.removed_hardware
     d['order_cost_total']=d.unit_cost*d.units

@@ -99,7 +99,7 @@ def build_report(day, rules, mode='review', query_fn=None, lifecycle_fn=None, tr
     empty = not evidence['row_count']
     unknown = bool(evidence.get('unknown_rule_inputs'))
     shared_diagnostics=evidence.get('diagnostics') or {}
-    unknown |= shared_diagnostics.get('source_status')=='failed' or bool(shared_diagnostics.get('summary',{}).get('unknown'))
+    unknown |= shared_diagnostics.get('source_status') in {'failed','incomplete'} or bool(shared_diagnostics.get('summary',{}).get('unknown'))
     has_observations = any(r['hit_count'] and not r['pending_reason'] for r in rule_summary)
     lifecycle = None
     if run_lifecycle:

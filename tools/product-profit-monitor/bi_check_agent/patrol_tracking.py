@@ -380,16 +380,22 @@ def review_history(report, state, mode_dir, snapshots, now, days=None, review_fn
         else:
             case['pending_reminder'] = {'notification_reason':reason, 'reminder_action_seq':action_seq}
         notifications.append(item)
+    supplementary = (report.get('diagnostics') or {}).get('source_status','unavailable')
+    if supplementary == 'read': supplementary = 'ok'
     health = {'main_query':'ok' if report['query_succeeded'] else 'failed',
               'lifecycle':('unavailable' if not report.get('lifecycle_review') else ('failed' if report['lifecycle_review']['status']=='failed' else 'ok')),
-              'supplementary':(report.get('diagnostics') or {}).get('source_status','unavailable'),
+              'supplementary':supplementary,
               'cost_provenance':'unavailable' if failures else ('incomplete' if evidence_incomplete_days else 'ok'),
               'history':'failed' if failures or coverage['unreadable_reports'] else 'ok'}
     health_changes = {k:{'previous':state['health'].get(k),'current':v} for k,v in health.items()
                       if state['health'].get(k)!=v and (k in state['health'] or v in {'failed','unavailable','incomplete'})}
     pending_health = state.pop('pending_health',{})
     for key, change in health_changes.items():
-        pending_health[key] = {'previous':pending_health.get(key,change)['previous'], 'current':change['current']}
+        previous = pending_health.get(key,change)['previous']
+        if previous == change['current']:
+            pending_health.pop(key,None)
+        else:
+            pending_health[key] = {'previous':previous,'current':change['current']}
     if not deliver:
         state['pending_health'] = pending_health
     state['health'] = health

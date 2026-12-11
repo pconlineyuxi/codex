@@ -247,7 +247,8 @@ def business_filters(mode,start,end,parsed,namespace="query",windows=None):
     loaded=st.session_state.get(namespace+'business_options',{})
     if loaded.get('window')!=window_key: loaded={}
     if mode!='demo':
-        if st.button('加载 Marketplace / Store',help='读取选定日期范围的选项。留空表示全部。',key=namespace+'_load_options'):
+        if st.button('加载 Marketplace / Store',help='读取选定日期范围的选项。留空表示全部。',
+                     key=namespace+'_load_options',disabled=any(lo is None or hi is None or lo>=hi for lo,hi in windows)):
             try:
                 with st.spinner('读取平台和店铺名称…'):
                     loaded={'window':window_key,'pairs':[row for lo,hi in windows for row in available_business_options(lo,hi)]}
@@ -312,7 +313,7 @@ def queries(mode):
 def _prepare_query(mode):
     if 'question' not in st.session_state:
         st.session_state['question']=st.session_state.get('query_question_buffer','')
-    text=st.text_area('业务问题',placeholder='查昨天 SKU DEMO-COST 的产品成本缺失数据' if mode=='demo' else '查昨天有广告支出但没有销售的产品',key='question')
+    text=st.text_area('业务问题',placeholder='查昨天 SKU DEMO-COST 的产品成本缺失数据' if mode=='demo' else '查昨天有广告支出但没有销售的产品',key='question',max_chars=4000)
     st.session_state['query_question_buffer']=text
     question = text.strip()
     draft_key = ('parsed_query_text', question, mode)
@@ -335,9 +336,9 @@ def _query_form(mode, question, parsed):
     form_id=mode+hashlib.sha256(question.encode()).hexdigest()[:12]+hashlib.sha256(
         json.dumps(parsed,sort_keys=True,default=str).encode()).hexdigest()[:12]
     if parsed:
+        for warning in parsed.get('warnings',[]):
+            st.warning(warning)
         if parsed.get('ai_status') in {'failed','not_configured'}:
-            for warning in parsed.get('warnings',[]):
-                st.warning(warning)
             st.caption('以下为本地规则解析草稿；parsed=true 仅表示识别到了日期范围，不表示 AI 调用成功或所有条件都已识别。')
         field_gaps = parsed.get('missing_required_fields') or parsed.get('unresolved_terms')
         with st.expander('查看解析结果与未识别条件',expanded=bool(field_gaps)):
@@ -346,8 +347,15 @@ def _query_form(mode, question, parsed):
         try:return date.fromisoformat(parsed.get(name,''))
         except (ValueError,TypeError):return fallback
     c1,c2=st.columns(2)
-    start=c1.date_input('开始日期',value=parsed_date('start_date',_now()-timedelta(days=1 if mode=='live_test' else 7)),key='query_start_'+form_id)
-    end=c2.date_input('结束日期（不包含）',value=parsed_date('end_date',_now()),key='query_end_'+form_id)
+    explicit_dates=bool(parsed and (not parsed.get('start_date') or not parsed.get('end_date')))
+    start=c1.date_input('开始日期',value=parsed_date('start_date',None if explicit_dates else _now()-timedelta(days=1 if mode=='live_test' else 7)),key='query_start_'+form_id)
+    end=c2.date_input('结束日期（不包含）',value=parsed_date('end_date',None if explicit_dates else _now()),key='query_end_'+form_id)
+    dates_ready=start is not None and end is not None and start<end
+    if not dates_ready:
+        st.warning('请选择有效的起止日期，结束日期必须晚于开始日期。')
+    elif (end-start).days>366:
+        st.warning('单次查询最多一年，请缩短日期范围。')
+        dates_ready=False
     filters=business_filters(mode,start,end,parsed,namespace='query_'+form_id)
     dims=st.multiselect('汇总维度',['main_ir','ir','sku','marketplace','store','day','week','month'],default=parsed.get('aggregation_dimensions') or ['marketplace','store','sku'],format_func=FIELD_LABELS.get,key='query_dims_'+form_id)
     if not dims: st.warning('汇总维度不能为空，请至少选择一个汇总维度。')
@@ -360,7 +368,7 @@ def _query_form(mode, question, parsed):
         or not filters.get('marketplace') and not filters.get('store')))
     accepted=st.checkbox('我已核对查询日期、业务范围和检查规则',key='query_confirm_'+form_id+scope_key) if confirm else True
     accepted=accepted and (not question or bool(parsed))
-    if st.button('执行查询与检查',type='primary',disabled=not accepted or not dims):
+    if st.button('执行查询与检查',type='primary',disabled=not accepted or not dims or not dates_ready):
         try:
             request=AnomalyQueryRequest(start_date=start,end_date=end,aggregation_dimensions=dims,anomaly_rules=rules,**filters)
             with st.spinner('读取数据并核对规则…'):
@@ -404,8 +412,12 @@ def _show_query_result(mode, result, result_scope, desired_signature):
         with results:
             _query_result_tables(result,summary)
         with follow_up, st.container(border=True,key='analysis-follow-up'):
-            scan_questions(record,mode,'unconfirmed' if is_prior else desired_signature,namespace='query_scan',
-                title='追问本次查询',side_panel=True)
+            if result['evidence']['row_count']:
+                scan_questions(record,mode,'unconfirmed' if is_prior else desired_signature,namespace='query_scan',
+                    title='追问本次查询',side_panel=True)
+            else:
+                st.markdown('**追问本次查询**')
+                st.caption('查到源记录后即可追问。')
 
 
 def _query_result_tables(result, summary):
@@ -549,6 +561,7 @@ def main():
             st.session_state.pop(key,None)
         for key in list(st.session_state):
             if key.endswith('business_options'): st.session_state.pop(key,None)
+        st.session_state.pop('parsed_query',None)
         st.session_state['data_policy']=policy
     st.set_page_config(page_title='Product Profit · 数据巡检',page_icon='🔎',layout='wide',initial_sidebar_state='collapsed')
     st.markdown("""<style>

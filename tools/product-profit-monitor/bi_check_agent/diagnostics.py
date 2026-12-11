@@ -4,11 +4,12 @@ from datetime import datetime, time, timedelta, timezone
 from hashlib import sha256
 import json
 import os
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from bi_check_agent import core, patrol_policy, cost_provenance, outbound_evidence
+from bi_check_agent import core, db, patrol_policy, cost_provenance, outbound_evidence
 from bi_check_agent.rule_catalog import rules_with_tag
 
 ZONE = ZoneInfo('America/New_York')
@@ -30,6 +31,16 @@ def key_for(row):
     return sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
 
 
+def source_match_key(row):
+    """Normalize wire representations only for this verification, not stored identities."""
+    stamp = row.get('date_order')
+    if pd.notna(stamp):
+        stamp = pd.Timestamp(stamp)
+        if stamp.tzinfo is not None:
+            row = {**row,'date_order':stamp.tz_convert(ZONE).tz_localize(None)}
+    return key_for(row)
+
+
 def cost_due(scan, now):
     """The business deadline, shared with creation/outbound cohort checks."""
     if scan is None or pd.isna(scan): return None
@@ -40,15 +51,31 @@ def cost_due(scan, now):
 
 
 SOURCE_SQL = """
+WITH result_groups AS MATERIALIZED (
+    SELECT m.order_name,m.market_place,m.store,m.sku,m.ir,m.date_order,
+           COUNT(*) AS result_matches,MIN(m.product_cost_unit) AS result_cost,
+           MIN(m.price_subtotal-ABS(m.promotion)) AS result_sales, MIN(m.units) AS result_units,
+           MIN(m.hardware_cost) AS result_hardware_cost, MIN(m.removed_hardware) AS result_removed_hardware
+    FROM bi.ba_mv_profit_order_line_and_ad_info m
+    WHERE m.type='order' AND m.order_name IN ({placeholders})
+      AND m.date_order>=:start AND m.date_order<:end
+      AND m.main_ir NOT IN ('SHIPPING FEE','SHIPMENT DISCOUNT','GIFT WRAPPER FEE','PROMOTION DISCOUNT')
+    GROUP BY m.order_name,m.market_place,m.store,m.sku,m.ir,m.date_order
+), direct_source AS (
+    SELECT * FROM json_to_recordset(CAST(:source_rows AS json)) AS r(
+        order_line_id bigint,order_name text,market_place text,store text,sku text,ir text,
+        date_order timestamp,source_cost double precision,source_sales double precision,
+        source_units double precision,source_hardware_cost double precision,source_removed_hardware double precision)
+)
 SELECT p.order_line_id,p.order_name AS order_id,p.market_place,p.store,p.sku,p.ir,p.date_order,
-       p.product_cost_unit AS source_cost,p.price_subtotal-ABS(p.promotion) AS source_sales, p.units AS source_units,
-       p.hardware_cost AS source_hardware_cost,p.removed_hardware AS source_removed_hardware,
+       p.source_cost,p.source_sales,p.source_units,p.source_hardware_cost,p.source_removed_hardware,
        sl.product_cost_unit AS raw_cost,sl.order_id AS raw_order_id,sl.product_id,so.create_date AS created_at,so.name AS order_number,
        so.state AS order_state,so.walmart_status,so.is_amazon_canceled,
        so.amz_fulfullment_order_status,so.cwzy_ss_order_status,sl.qty_delivered,
        outbound.last_scan_at,outbound.positive_scan_records, matches.line_matches,
-       mv.result_matches,mv.result_cost,mv.result_sales,mv.result_units,mv.result_hardware_cost,mv.result_removed_hardware
-FROM bi.ba_profit_order_line_info p
+       COALESCE(mv.result_matches,0) AS result_matches,mv.result_cost,mv.result_sales,mv.result_units,
+       mv.result_hardware_cost,mv.result_removed_hardware
+FROM direct_source p
 JOIN public.sale_order_line sl ON sl.id=p.order_line_id
 JOIN public.sale_order so ON so.id=sl.order_id
 LEFT JOIN LATERAL (
@@ -59,22 +86,46 @@ LEFT JOIN LATERAL (
     SELECT COUNT(*) AS line_matches FROM public.sale_order_line x
     WHERE x.order_id=sl.order_id AND x.product_id=sl.product_id
 ) matches ON TRUE
-LEFT JOIN LATERAL (
-    SELECT COUNT(*) AS result_matches,MIN(m.product_cost_unit) AS result_cost,
-           MIN(m.price_subtotal-ABS(m.promotion)) AS result_sales, MIN(m.units) AS result_units,
-           MIN(m.hardware_cost) AS result_hardware_cost, MIN(m.removed_hardware) AS result_removed_hardware
-    FROM bi.ba_mv_profit_order_line_and_ad_info m
-    WHERE m.type='order' AND m.order_name=p.order_name
-      AND m.market_place IS NOT DISTINCT FROM p.market_place
-      AND m.store IS NOT DISTINCT FROM p.store AND m.sku IS NOT DISTINCT FROM p.sku
-      AND m.ir IS NOT DISTINCT FROM p.ir AND m.date_order=p.date_order
-      AND m.main_ir NOT IN ('SHIPPING FEE','SHIPMENT DISCOUNT','GIFT WRAPPER FEE','PROMOTION DISCOUNT')
-) mv ON TRUE
-WHERE p.order_name IN ({placeholders})
-  AND p.date_order>=:start AND p.date_order<:end
-  AND p.main_ir NOT IN ('SHIPPING FEE','SHIPMENT DISCOUNT','GIFT WRAPPER FEE','PROMOTION DISCOUNT')
+LEFT JOIN result_groups mv ON mv.order_name=p.order_name AND mv.date_order=p.date_order
+  AND mv.market_place IS NOT DISTINCT FROM p.market_place
+  AND mv.store IS NOT DISTINCT FROM p.store AND mv.sku IS NOT DISTINCT FROM p.sku
+  AND mv.ir IS NOT DISTINCT FROM p.ir
 LIMIT :max_rows
 """
+
+DIRECT_SQL = """
+SELECT p.order_line_id,p.order_name,p.market_place,p.store,p.sku,p.ir,p.date_order,
+       p.product_cost_unit AS source_cost,{sales_fields},
+       p.hardware_cost AS source_hardware_cost,p.removed_hardware AS source_removed_hardware
+FROM {source_view} p
+WHERE p.order_name IN ({placeholders})
+  AND p.date_order>=:start AND p.date_order<:end
+  AND {fixed_main_ir}
+LIMIT :max_rows
+"""
+DIRECT_COLUMNS = ('order_line_id','order_name','market_place','store','sku','ir','date_order',
+                  'source_cost','source_sales','source_units','source_hardware_cost','source_removed_hardware')
+
+
+def _source_batch(sql, params, placeholders, source_view, sales_fields, query_fn, cap):
+    direct = query_fn(DIRECT_SQL.format(placeholders=placeholders,source_view=source_view,sales_fields=sales_fields,
+                                      fixed_main_ir=core.FIXED_MAIN_IR_SQL),params)
+    if len(direct)>cap:
+        raise ValueError('原因核查来源超限')
+    if direct.empty:
+        return direct
+    if not set(DIRECT_COLUMNS)<=set(direct.columns):
+        raise ValueError('直接来源缺少核查字段')
+    # Separate connection/planning from the slow view expansion. Preserve PostgreSQL
+    # microseconds and decimal precision across the bounded in-memory handoff.
+    records = [{key:(None if pd.isna(row[key]) else row[key]) for key in DIRECT_COLUMNS}
+               for row in direct.to_dict('records')]
+    for row in records:
+        stamp = row['date_order']
+        if stamp is not None and getattr(stamp,'tzinfo',None) is not None:
+            row['date_order'] = pd.Timestamp(stamp).tz_convert(ZONE).tz_localize(None)
+    packed = json.dumps(records,default=str,ensure_ascii=False,allow_nan=False)
+    return query_fn(sql,{**params,'source_rows':packed})
 
 
 def fetch_source(rows, request, query_fn):
@@ -82,20 +133,38 @@ def fetch_source(rows, request, query_fn):
     frames, total, size = [], 0, 0
     cap = int(os.getenv('MAX_RESULT_ROWS', '50000'))
     if cap < 1: raise ValueError('读取上限必须大于零')
-    for offset in range(0, len(names), 200):
-        params = {f'o{i}':n for i,n in enumerate(names[offset:offset+200])}
+    kind='sales' if set(request.anomaly_rules)&SALES_RULES else 'cost'
+    source_view = 'bi.ba_order_line_info' if kind=='cost' else 'bi.ba_profit_order_line_info'
+    sales_fields = ('NULL::double precision AS source_sales, NULL::double precision AS source_units' if kind=='cost'
+                    else 'p.price_subtotal-ABS(p.promotion) AS source_sales, p.units AS source_units')
+    batch_size = 100 if kind=='cost' else 200
+    batches=[names[offset:offset+batch_size] for offset in range(0,len(names),batch_size)][::-1]
+    failed_batches=0
+    deadline = monotonic()+120
+    while batches:
+        if monotonic()>=deadline:
+            failed_batches += len(batches)
+            break
+        batch=batches.pop()
+        params = {f'o{i}':n for i,n in enumerate(batch)}
         params.update(start=str(request.start_date),end=str(request.end_date),max_rows=cap+1)
         placeholders = ','.join(':'+k for k in params if k.startswith('o'))
-        kind='sales' if set(request.anomaly_rules)&SALES_RULES else 'cost'
-        sql=SOURCE_SQL
-        if kind=='cost':
-            # The deployed profit view takes cost unchanged from this base view.
-            # Avoid its unrelated settlement/promotion joins for cost-only probes.
-            sql=sql.replace('FROM bi.ba_profit_order_line_info p','FROM bi.ba_order_line_info p').replace('p.price_subtotal-ABS(p.promotion) AS source_sales, p.units AS source_units',
-                    'NULL::double precision AS source_sales, NULL::double precision AS source_units')
-        from bi_check_agent.db import source_timezone
-        with source_timezone():
-            frame = query_fn(sql.format(placeholders=placeholders), params)
+        sql=SOURCE_SQL.format(placeholders=placeholders,source_view=source_view,sales_fields=sales_fields)
+        try:
+            with db.source_timezone(), db.statement_deadline(min(45,max(1,deadline-monotonic()))):
+                frame = _source_batch(sql,params,placeholders,source_view,sales_fields,query_fn,cap)
+        except db.QueryTimeout:
+            if len(batch)>1:
+                pivot=len(batch)//2
+                batches.extend((batch[:pivot],batch[pivot:]))
+            else:
+                failed_batches += 1
+            continue
+        except RuntimeError:
+            if not frames:
+                raise
+            failed_batches += len(batches)+1
+            break
         if len(frame)>cap: raise ValueError('原因核查来源超限')
         total += len(frame)
         size += int(frame.memory_usage(index=True,deep=True).sum())
@@ -107,7 +176,9 @@ def fetch_source(rows, request, query_fn):
             frame=outbound_evidence.enrich_source(frame, query_fn)
             frame=cost_provenance.enrich(frame, query_fn)
         frames.append(frame)
-    return pd.concat(frames,ignore_index=True) if frames else pd.DataFrame()
+    source=pd.concat(frames,ignore_index=True) if frames else pd.DataFrame()
+    source.attrs['failed_batches']=failed_batches
+    return source
 
 
 def assess(rule, row, source, now, *, matches=1):
@@ -223,21 +294,24 @@ def build(rows, anomalies, request, mode, query_fn, now=None):
                 continue
             part=request.model_copy(update={'anomaly_rules':sorted(set(request.anomaly_rules)&rules)})
             try:
-                frames.append(fetch_source(candidates,part,query_fn))
+                frame=fetch_source(candidates,part,query_fn)
+                if frame.attrs.get('failed_batches'):
+                    failures.append(kind)
+                frames.append(frame)
             except Exception:
                 failures.append(kind)
     source=pd.concat(frames,ignore_index=True) if frames else pd.DataFrame()
     failure='来源核查未完成，保留候选，不确认原因或恢复。' if failures else None
     indexed = {}
     for record in source.to_dict('records'):
-        indexed.setdefault((key_for(record),record['_source_kind']),[]).append(record)
+        indexed.setdefault((source_match_key(record),record['_source_kind']),[]).append(record)
     counts = Counter(key_for(row) for row in rows.to_dict('records') if row.get('type')=='order')
     grouped = {}
     unresolved = set()
     for row in anomalies.to_dict('records'):
         obj = key_for(row)
         for rule in row['anomaly_rules'].split(', '):
-            candidates = indexed.get((obj,'cost' if rule in COST_RULES else 'sales'),[])
+            candidates = indexed.get((source_match_key(row),'cost' if rule in COST_RULES else 'sales'),[])
             item = assess(rule,row,candidates[0] if len(candidates)==1 else None,now,
                           matches=max(len(candidates),counts.get(obj,1)))
             if mode=='demo':
@@ -265,7 +339,8 @@ def build(rows, anomalies, request, mode, query_fn, now=None):
     for i,item in enumerate(items):
         item['evidence_id']='diagnosis-'+sha256(json.dumps([request.model_dump(mode='json'),item],sort_keys=True,default=str).encode()).hexdigest()[:16]
         item['assessment_label']=LABELS[item['assessment']]
-    return {'schema_version':1,'source_status':'failed' if failure else ('read' if not source.empty else 'not_read'),
+    status = ('incomplete' if not source.empty else 'failed') if failure else ('read' if not source.empty else 'not_read')
+    return {'schema_version':1,'source_status':status,
             'checked_at':now.isoformat(),
             'source_session_timezone':'UTC','business_timezone':str(ZONE),
             'source_error':failure,'failed_cohorts':failures,'job_completion_verified':False,'assessments':items,

@@ -37,6 +37,10 @@ def source(**changes):
     return row
 
 
+def direct_rows(*records):
+    return pd.DataFrame([{**row,'order_name':row['order_id']} for row in records]).loc[:,list(d.DIRECT_COLUMNS)]
+
+
 @pytest.mark.parametrize('changes,state,reason',[
     ({'last_scan_at':None},'waiting_data','not_shipped'),
     ({'last_scan_at':'2026-10-27 14:00:00'},'waiting_data','before_cost_deadline'),
@@ -59,7 +63,9 @@ def test_cost_assessment_prerequisites(changes,state,reason):
 def test_mixed_missing_duplicate_unknown_and_no_raw_exports():
     frame=rows()
     hits=core.detect_anomalies(frame,request().anomaly_rules)
-    def run(sql,params):return pd.DataFrame([source(),source()])
+    def run(sql,params):
+        if 'LATERAL' in sql: return pd.DataFrame([source(),source()])
+        return direct_rows(source(),source())
     report=d.build(frame,hits,request(),'live_test',run,NOW)
     assert all(i['assessment']=='unknown' for i in report['assessments'])
     assert report['summary']['unknown']==1  # Two rules, one business object.
@@ -84,10 +90,33 @@ def test_source_truncation_is_not_a_verified_reason(monkeypatch):
     assert report['source_status']=='failed'
 
 
+def test_source_timeout_splits_and_keeps_successful_evidence():
+    from bi_check_agent.db import QueryTimeout
+    seen=[]
+    def query(sql,params):
+        names={value for key,value in params.items() if key.startswith('o')}
+        seen.append(names)
+        if len(names)>1 or names=={'UNREADABLE'}:
+            raise QueryTimeout('timed out')
+        row=source(order_id=next(iter(names)))
+        return pd.DataFrame([row]) if 'LATERAL' in sql else direct_rows(row)
+    req=request().model_copy(update={'anomaly_rules':['zero_sales_with_units']})
+    frame=d.fetch_source(pd.DataFrame({'order_id':['READABLE','UNREADABLE']}),req,query)
+    assert seen[0]=={'READABLE','UNREADABLE'}
+    assert frame.order_id.tolist()==['READABLE'] and frame.attrs['failed_batches']==1
+
+
+def test_equivalent_source_times_match_across_timezone_representations():
+    row={'date_order':'2026-12-10 00:00:00'}
+    assert d.source_match_key(row)==d.source_match_key({'date_order':'2026-12-10 05:00:00+00:00'})
+
+
 def test_service_codex_and_worker_use_identical_assessment(monkeypatch):
     frame=rows()
     def run(sql,params):
-        return pd.DataFrame([source(raw_cost=None)]) if 'LATERAL' in sql else frame.copy()
+        if 'LATERAL' in sql: return pd.DataFrame([source(raw_cost=None)])
+        if 'FROM bi.ba_order_line_info p' in sql: return direct_rows(source())
+        return frame.copy()
     monkeypatch.setattr(service.db,'run_query',run)
     # Fix the shared clock, not each consumer's interpretation.
     original=d.build
@@ -160,10 +189,15 @@ def test_aggregate_object_keys_keep_days_separate():
 
 def test_readonly_lookup_uses_actual_product_id_and_fixed_exclusions():
     calls=[]
-    d.fetch_source(rows(),request(),lambda sql,params:calls.append((sql,params)) or pd.DataFrame())
-    sql,params=calls[0]
+    def read(sql,params):
+        calls.append((sql,params))
+        return pd.DataFrame([source()]) if 'LATERAL' in sql else direct_rows(source())
+    d.fetch_source(rows(),request(),read)
+    direct,_=calls[0]
+    sql,params=calls[1]
     assert 'h.product_id=sl.product_id' in sql
-    assert 'p.order_name IN (:o0)' in sql
+    assert 'p.order_name IN (:o0)' in direct and 'source_rows' in params
+    assert core.FIXED_MAIN_IR_SQL in direct
     assert 'PROMOTION DISCOUNT' in sql and 'm.main_ir NOT IN' in sql
     assert rows().iloc[0]['order_id'] not in sql
 
@@ -185,7 +219,9 @@ def test_group_evidence_keeps_range_not_first_line_value():
     frame=pd.concat([frame,second],ignore_index=True)
     a=source(source_cost=50.,raw_cost=50.)
     b=source(source_cost=70.,raw_cost=70.,order_id='OTHER')
-    report=d.build(frame,core.detect_anomalies(frame,request().anomaly_rules),request(),'live_test',lambda *a_:pd.DataFrame([a,b]),NOW)
+    def read(sql,params):
+        return pd.DataFrame([a,b]) if 'LATERAL' in sql else direct_rows(a,b)
+    report=d.build(frame,core.detect_anomalies(frame,request().anomaly_rules),request(),'live_test',read,NOW)
     assert report['summary']['verified_difference']==2
     for item in report['assessments']:
         assert item['measurement_ranges']['source_cost']=={'min':50.,'max':70.,'missing_count':0}
@@ -230,7 +266,14 @@ def test_waiting_guard_preserves_database_timestamp_precision(monkeypatch):
     frame=rows()
     frame['date_order']=pd.to_datetime(frame.date_order)+pd.Timedelta(microseconds=123)
     src=source(last_scan_at=None,date_order=frame.iloc[0]['date_order'])
-    monkeypatch.setattr(service.db,'run_query',lambda sql,params:pd.DataFrame([src]) if 'LATERAL' in sql else frame.copy())
+    def read(sql,params):
+        if 'LATERAL' in sql:
+            assert '00:00:00.000123' in params['source_rows']
+            return pd.DataFrame([src])
+        if 'FROM bi.ba_order_line_info p' in sql:
+            return direct_rows(src)
+        return frame.copy()
+    monkeypatch.setattr(service.db,'run_query',read)
     result=service.query(request(),'live_test')
     assert result['evidence']['diagnostics']['summary']['waiting_data']==1
     monkeypatch.setattr(service,'query',lambda *a,**kw:result)
@@ -273,9 +316,9 @@ def test_cost_source_survives_failed_sales_probe():
     def query(sql, _):
         if 'bi.ba_profit_order_line_info p' in sql:
             raise RuntimeError('disconnected')
-        return pd.DataFrame([source(raw_cost=None)])
+        return pd.DataFrame([source(raw_cost=None)]) if 'LATERAL' in sql else direct_rows(source())
     result = d.build(frame,core.detect_anomalies(frame,req.anomaly_rules),req,'live_test',query,NOW)
-    assert result['source_status']=='failed' and result['failed_cohorts']==['sales']
+    assert result['source_status']=='incomplete' and result['failed_cohorts']==['sales']
     assert {i['rule']:i['reason_code'] for i in result['assessments']}=={
         'missing_product_cost':'raw_cost_missing','zero_sales_with_units':'source_unavailable'}
 
