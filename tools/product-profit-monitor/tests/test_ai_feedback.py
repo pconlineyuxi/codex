@@ -32,7 +32,9 @@ def failing_api(monkeypatch, code='credit_balance_exhausted', status=429):
 
 
 def select_page(app, page):
-    next(r for r in app.radio if r.label == '工作区').set_value(page).run()
+    app.query_params['page']=next(key for key,label in ui.WORKSPACES.items() if label==page)
+    app.session_state['workspace']=page
+    app.run()
 
 
 @pytest.mark.parametrize('page,run_button,namespace', [
@@ -43,7 +45,7 @@ def select_page(app, page):
 def test_all_chats_show_quota_and_recover_without_losing_data(tmp_path, monkeypatch, page, run_button, namespace):
     calls = failing_api(monkeypatch)
     monkeypatch.setenv('PROFIT_STATE_DB', str(tmp_path / 'state.sqlite3'))
-    app = AppTest.from_file(APP).run()
+    app = AppTest.from_file(APP).run(timeout=15)
     select_page(app, page)
     if page == '利润变化分析':
         next(t for t in app.text_input if t.label == 'SKU').set_value('DEMO-HEALTHY').run()
@@ -100,7 +102,7 @@ def test_chat_preserves_failure_category(monkeypatch, code, status, category):
 def test_parser_notice_persists_and_success_clears(tmp_path, monkeypatch, code, expected, billing):
     calls = failing_api(monkeypatch, code)
     monkeypatch.setenv('PROFIT_STATE_DB', str(tmp_path / 'state.sqlite3'))
-    app = AppTest.from_file(APP).run()
+    app = AppTest.from_file(APP).run(timeout=15)
     select_page(app, '业务问题定位')
     next(t for t in app.text_area if t.label == '业务问题').set_value('查找昨天只有广告花费但没有销售的产品')
     next(b for b in app.button if b.label == '解析为查询草稿').click().run()

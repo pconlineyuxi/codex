@@ -215,7 +215,8 @@ def test_real_patrol_home_opens_evidence_and_history_without_choosing_twice(tmp_
     app.run()
     assert not app.exception and not app.error
     assert [metric.value for metric in app.metric[:2]]==['1','1']
-    next(b for b in app.button if b.label=='查看证据').click().run()
+    app.query_params['case'] = key
+    app.run()
     assert not app.exception
     assert app.query_params['case']==[key]
     assert any(header.value=='核查依据' for header in app.subheader)
@@ -225,11 +226,36 @@ def test_real_patrol_home_opens_evidence_and_history_without_choosing_twice(tmp_
     next(b for b in app.button if b.label=='查看全部历史问题').click().run()
     assert app.query_params['page']==['history']
     next(i for i in app.text_input if i.label=='搜索疑点').set_value('SO-TEST-01').run()
-    next(b for b in app.button if b.label=='查看证据').click().run()
+    app.query_params['case'] = key
+    app.run()
     assert app.query_params['case']==[key]
     fresh = AppTest.from_file(path)
     fresh.query_params.update({'mode':'live','page':'history','case':key})
     fresh.run()
     assert not fresh.exception
     next(b for b in fresh.button if b.label=='返回异常历史').click().run()
-    assert fresh.title[0].value=='异常历史'
+    assert fresh.header[0].value=='异常历史'
+
+
+def test_batch_reminder_changes_are_atomic_and_apply_only_to_explicit_cases(tmp_path):
+    rows = [observation(line=number) for number in range(1,5)]
+    keys = [tracking.identity(row) for row in rows]
+    data = state()
+    initial = report()
+    tracking.review_history(initial,data,tmp_path,[snapshot(*rows)],NOW)
+    patrol.atomic_json(tmp_path/'tracking-state.json',data)
+
+    assert reminders.change_many(tmp_path,dict.fromkeys(keys[:2]),ignore=True,actor='Tester',reason='Known')==2
+    after_ignore = reminders.decisions(tmp_path)
+    assert set(after_ignore)==set(keys[:2])
+    notification = reminders.current_notification(initial['notification'],after_ignore)
+    assert {item['case_id'] for item in notification['items']}==set(keys[2:])
+
+    versions = {key:after_ignore[key]['seq'] for key in keys[:2]}
+    with pytest.raises(ValueError,match='已更新'):
+        reminders.change_many(tmp_path,{keys[0]:versions[keys[0]],keys[1]:0},ignore=False,actor='Tester')
+    assert reminders.decisions(tmp_path)==after_ignore
+    assert reminders.change_many(tmp_path,versions,ignore=False,actor='Tester')==2
+    rerun = report()
+    tracking.review_history(rerun,data,tmp_path,[snapshot(*rows)],NOW+timedelta(hours=1))
+    assert {item['case_id'] for item in rerun['notification']['items'] if item['notification_reason']=='restored'}==set(keys[:2])

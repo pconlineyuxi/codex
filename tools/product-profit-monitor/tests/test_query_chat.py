@@ -11,8 +11,10 @@ def test_query_result_gets_inline_chat_without_extra_query(tmp_path,monkeypatch)
         return {'content':'源数据核查结果。','evidence':{'kind':'query'}}
     monkeypatch.setattr(profit_analysis,'answer',fake_answer)
     app=AppTest.from_file(str(Path(__file__).resolve().parents[1]/'app.py')).run()
-    next(r for r in app.radio if r.label=='工作区').set_value('业务问题定位').run()
-    assert app.chat_input[0].disabled
+    app.query_params['page']='query'
+    app.session_state['workspace']='业务问题定位'
+    app.run()
+    assert not app.chat_input
     next(b for b in app.button if b.label=='执行查询与检查').click().run()
     assert not app.exception and not app.chat_input[0].disabled
     def unexpected(*a,**kw):raise AssertionError('chat must not query database again')

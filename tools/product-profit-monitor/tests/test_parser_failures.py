@@ -89,7 +89,9 @@ def test_page_shows_quota_reason_and_keeps_recognized_rule(tmp_path, monkeypatch
     api_failure(monkeypatch)
     monkeypatch.setenv('PROFIT_STATE_DB', str(tmp_path / 'state.sqlite3'))
     app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / 'app.py')).run()
-    next(r for r in app.radio if r.label == '工作区').set_value('业务问题定位').run()
+    app.query_params['page']='query'
+    app.session_state['workspace']='业务问题定位'
+    app.run()
     next(t for t in app.text_area if t.label == '业务问题').set_value(QUESTION)
     next(b for b in app.button if b.label == '解析为查询草稿').click().run()
     assert not app.exception

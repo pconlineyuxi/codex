@@ -37,9 +37,9 @@ d=st.date_input('date',date(2026,9,1))
 f=ui.business_filters('live_test',d,date(2026,9,20),{})
 st.json(f)
 ''').run()
-    next(b for b in app.button if b.label=='加载当前日期范围内的平台和店铺选项').click().run()
-    next(m for m in app.multiselect if m.label.startswith('店铺')).set_value(['Store A']).run()
-    next(m for m in app.multiselect if m.label.startswith('平台')).set_value(['Walmart']).run()
+    next(b for b in app.button if b.label=='加载 Marketplace / Store').click().run()
+    next(m for m in app.multiselect if m.label=='Store').set_value(['Store A']).run()
+    next(m for m in app.multiselect if m.label=='Marketplace').set_value(['Walmart']).run()
     assert json.loads(app.json[0].value)['store']==['Store A']
     assert any('已保留筛选' in w.value for w in app.warning)
     app.date_input[0].set_value(date(2026,9,2)).run()
@@ -50,7 +50,9 @@ st.json(f)
 def test_failed_requery_disables_chat_until_success(tmp_path,monkeypatch):
     monkeypatch.setenv('PROFIT_STATE_DB',str(tmp_path/'state.sqlite3'))
     app=AppTest.from_file(str(Path(__file__).resolve().parents[1]/'app.py')).run()
-    next(r for r in app.radio if r.label=='工作区').set_value('业务问题定位').run()
+    app.query_params['page']='query'
+    app.session_state['workspace']='业务问题定位'
+    app.run()
     run=lambda:next(b for b in app.button if b.label=='执行查询与检查').click().run()
     run()
     original=ui.query

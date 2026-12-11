@@ -10,7 +10,9 @@ def test_overview_and_demo_scan(tmp_path,monkeypatch):
     assert app.metric[0].value=='3'
     app.button[0].click().run(timeout=20)
     assert app.metric[0].value=='3'
-    next(r for r in app.radio if r.label=='工作区').set_value('业务问题定位').run()
+    app.query_params['page']='query'
+    app.session_state['workspace']='业务问题定位'
+    app.run()
     assert not app.exception
     next(b for b in app.button if b.label=='执行查询与检查').click().run(timeout=20)
     assert not app.exception
@@ -22,12 +24,15 @@ def test_manual_live_mode_keeps_workspaces_and_optional_store(tmp_path,monkeypat
     app=AppTest.from_file(str(Path(__file__).resolve().parents[1]/'app.py')).run()
     next(s for s in app.selectbox if s.label=='数据模式').set_value('live_test').run()
     assert not app.exception
-    assert app.radio[0].options==['巡查概览','业务问题定位','利润变化分析','异常历史','巡查计划']
-    assert app.radio[0].value=='巡查概览'
+    assert [tab.label for tab in app.tabs[:5]]==['巡查概览','业务问题定位','利润变化分析','异常历史','巡查计划']
+    assert app.session_state['workspace']=='巡查概览'
     next(b for b in app.button if b.label=='定位业务问题').click().run()
-    assert next(m for m in app.multiselect if m.label=='店铺（留空为全部）').value==[]
+    assert next(m for m in app.multiselect if m.label=='Store').value==[]
     for page in ['巡查概览','异常历史','巡查计划']:
-        next(r for r in app.radio if r.label=='工作区').set_value(page).run()
+        from bi_check_agent.ui import WORKSPACES
+        app.query_params['page']=next(key for key,label in WORKSPACES.items() if label==page)
+        app.session_state['workspace']=page
+        app.run()
         assert not app.exception
 
 
@@ -35,7 +40,9 @@ def test_empty_dimensions_disable_query_and_comparison(tmp_path,monkeypatch):
     from pathlib import Path
     monkeypatch.setenv('PROFIT_STATE_DB',str(tmp_path/'state.sqlite3'))
     app=AppTest.from_file(str(Path(__file__).resolve().parents[1]/'app.py')).run()
-    next(r for r in app.radio if r.label=='工作区').set_value('业务问题定位').run()
+    app.query_params['page']='query'
+    app.session_state['workspace']='业务问题定位'
+    app.run()
     next(m for m in app.multiselect if m.label=='汇总维度').set_value([]).run()
     assert not app.exception
     assert next(b for b in app.button if b.label=='执行查询与检查').disabled
@@ -56,17 +63,17 @@ def test_store_options_and_all_store_query(tmp_path,monkeypatch):
     app=AppTest.from_file(str(Path(__file__).resolve().parents[1]/'app.py')).run()
     next(s for s in app.selectbox if s.label=='数据模式').set_value('live_test').run()
     next(b for b in app.button if b.label=='定位业务问题').click().run()
-    next(b for b in app.button if b.label=='加载当前日期范围内的平台和店铺选项').click().run()
-    selector=next(m for m in app.multiselect if m.label=='店铺（留空为全部）')
+    next(b for b in app.button if b.label=='加载 Marketplace / Store').click().run()
+    selector=next(m for m in app.multiselect if m.label=='Store')
     assert selector.options==['Store A','Store B']
     next(b for b in app.button if b.label=='执行查询与检查').click().run()
     assert seen==[[]]
     assert not app.error and not app.exception
-    next(m for m in app.multiselect if m.label=='店铺（留空为全部）').set_value(['Store A','Store B']).run()
+    next(m for m in app.multiselect if m.label=='Store').set_value(['Store A','Store B']).run()
     next(b for b in app.button if b.label=='执行查询与检查').click().run()
     assert seen[-1]==['Store A','Store B']
-    next(m for m in app.multiselect if m.label=='平台（留空为全部）').set_value(['Platform A']).run()
-    assert next(m for m in app.multiselect if m.label=='店铺（留空为全部）').value==['Store A','Store B']
+    next(m for m in app.multiselect if m.label=='Marketplace').set_value(['Platform A']).run()
+    assert next(m for m in app.multiselect if m.label=='Store').value==['Store A','Store B']
     assert any('已保留筛选' in w.value for w in app.warning)
     assert not app.exception
 
@@ -82,7 +89,9 @@ def test_manual_scan_runs_without_enabling_schedule(tmp_path,monkeypatch):
     monkeypatch.setattr(ui,'query',fake_query)
     app=AppTest.from_file(str(Path(__file__).resolve().parents[1]/'app.py')).run()
     next(s for s in app.selectbox if s.label=='数据模式').set_value('live_test').run()
-    next(r for r in app.radio if r.label=='工作区').set_value('巡查概览').run()
+    app.query_params['page']='daily'
+    app.session_state['workspace']='巡查概览'
+    app.run()
     next(b for b in app.button if b.label=='立即巡查').click().run()
     assert not app.exception and not app.error
     assert seen[0][1]=='live_test'
@@ -104,7 +113,9 @@ def test_profit_analysis_chat_persists_and_blocks_stale_scope(tmp_path,monkeypat
         return {'content':'根据 [total]，这是本次数据的解释。','coverage':{'complete':True},'evidence':{'analysis_id':snapshot['id']}}
     monkeypatch.setattr(profit_analysis,'answer',fake_answer)
     app=AppTest.from_file(str(Path(__file__).resolve().parents[1]/'app.py')).run()
-    next(r for r in app.radio if r.label=='工作区').set_value('利润变化分析').run()
+    app.query_params['page']='profit'
+    app.session_state['workspace']='利润变化分析'
+    app.run()
     next(t for t in app.text_input if t.label=='SKU').set_value('DEMO-HEALTHY').run()
     next(b for b in app.button if b.label=='开始利润分析').click().run(timeout=20)
     assert not app.exception and not app.error
@@ -128,8 +139,12 @@ def test_profit_analysis_chat_persists_and_blocks_stale_scope(tmp_path,monkeypat
     assert app.session_state['profit_snapshot']['id']!=initial
     assert app.session_state['profit_chat']==[]
     assert not app.chat_input[0].disabled
-    next(r for r in app.radio if r.label=='工作区').set_value('业务问题定位').run()
-    next(r for r in app.radio if r.label=='工作区').set_value('利润变化分析').run()
+    app.query_params['page']='query'
+    app.session_state['workspace']='业务问题定位'
+    app.run()
+    app.query_params['page']='profit'
+    app.session_state['workspace']='利润变化分析'
+    app.run()
     assert len(app.metric)==3 and not app.chat_input[0].disabled
 
 
@@ -138,7 +153,9 @@ def test_failed_comparison_keeps_previous_result(tmp_path,monkeypatch):
     from bi_check_agent import profit_analysis
     monkeypatch.setenv('PROFIT_STATE_DB',str(tmp_path/'state.sqlite3'))
     app=AppTest.from_file(str(Path(__file__).resolve().parents[1]/'app.py')).run()
-    next(r for r in app.radio if r.label=='工作区').set_value('利润变化分析').run()
+    app.query_params['page']='profit'
+    app.session_state['workspace']='利润变化分析'
+    app.run()
     next(t for t in app.text_input if t.label=='SKU').set_value('DEMO-HEALTHY').run()
     next(b for b in app.button if b.label=='开始利润分析').click().run(timeout=20)
     initial=app.session_state['profit_snapshot']['id']
@@ -154,7 +171,9 @@ def test_old_profit_snapshot_cannot_silently_use_aggregate_chat(tmp_path,monkeyp
     from pathlib import Path
     monkeypatch.setenv('PROFIT_STATE_DB',str(tmp_path/'state.sqlite3'))
     app=AppTest.from_file(str(Path(__file__).resolve().parents[1]/'app.py')).run()
-    next(r for r in app.radio if r.label=='工作区').set_value('利润变化分析').run()
+    app.query_params['page']='profit'
+    app.session_state['workspace']='利润变化分析'
+    app.run()
     next(t for t in app.text_input if t.label=='SKU').set_value('DEMO-HEALTHY').run()
     next(b for b in app.button if b.label=='开始利润分析').click().run(timeout=20)
     old=dict(app.session_state['profit_snapshot'])
@@ -175,7 +194,9 @@ def test_editing_question_invalidates_draft_and_scope_confirmation(tmp_path,monk
                 'ai_status':'succeeded','anomaly_rules':[]}
     monkeypatch.setattr(ui,'parse_business_description',parse)
     app=AppTest.from_file(str(Path(__file__).resolve().parents[1]/'app.py')).run()
-    next(widget for widget in app.radio if widget.label=='工作区').set_value('业务问题定位').run()
+    app.query_params['page']='query'
+    app.session_state['workspace']='业务问题定位'
+    app.run()
     def button(label):return next(b for b in app.button if b.label==label)
     def question():return next(t for t in app.text_area if t.label=='业务问题')
     question().set_value('查 A').run()
