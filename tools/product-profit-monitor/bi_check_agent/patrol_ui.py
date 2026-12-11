@@ -355,7 +355,7 @@ def _detail(mode_dir, case, decision, actor, *, inline=False):
             st.subheader('核查依据')
         st.write(patrol_tracking.STATE_LABELS[case['state']])
         evidence = patrol_tracking.EVIDENCE_LABELS.get(case['reason'])
-        if evidence and evidence!=patrol_tracking.STATE_LABELS[case['state']]:
+        if evidence and case['reason']!=case['state'] and evidence!=patrol_tracking.STATE_LABELS[case['state']]:
             st.write(evidence)
         st.caption(f"首次发现 {_stamp(case['first_seen_at'])} · 最近复查 {_stamp(case['last_checked_at'])}")
         if case.get('actual_ir') and case.get('sku'):

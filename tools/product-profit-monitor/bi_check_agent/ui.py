@@ -139,7 +139,7 @@ def manual_scan(store, mode):
         scan_questions(record,mode,signature)
 
 
-def scan_questions(record,mode,signature,namespace='manual_scan',title='就本次巡查继续提问'):
+def scan_questions(record,mode,signature,namespace='manual_scan',title='就本次巡查继续提问',*,side_panel=False):
     from bi_check_agent import profit_analysis
     from bi_check_agent.source_analysis import public_evidence
     st.markdown('**'+title+'**')
@@ -150,33 +150,49 @@ def scan_questions(record,mode,signature,namespace='manual_scan',title='就本�
     ready=status!='missing'
     stale=status=='stale'
     if not ready:
-        st.info('这份旧巡查记录没有保留源数据，请点击“立即巡查”重新运行后再提问。')
+        st.info('这份结果没有保留源数据，请重新查询后再提问。' if side_panel else
+                '这份旧巡查记录没有保留源数据，请点击“立即巡查”重新运行后再提问。')
     elif stale:
-        st.warning('巡查条件已变化或重新巡查未完成。下方保留旧结果，请重新巡查后继续提问。')
+        if not side_panel:
+            st.warning('巡查条件已变化或重新巡查未完成。下方保留旧结果，请重新巡查后继续提问。')
+        else:
+            st.caption('重新查询后可继续提问。')
+    elif side_panel:
+        st.caption(f"基于本次筛选后的 {len(snapshot['_source_frames']['current']):,} 条源记录。")
     else:
         st.caption(f"基于 {record['evidence']['start']} 至 {record['evidence']['end']}（结束日不含）的 {len(snapshot['_source_frames']['current'])} 条筛选后源记录分析；无需进行利润对比，也不要求成本字段完整。")
     chat=st.session_state.setdefault(namespace+'_chat',[])
     if chat and st.button('清空本次对话',key=namespace+'_clear'):
         st.session_state[namespace+'_chat']=[]
         chat=[]
-    for item in chat:
-        with st.chat_message(item['role']):
-            st.markdown(item['content'])
-            if item.get('evidence'):
-                with st.expander('查看巡查问答依据'):st.json(public_evidence(item['evidence']))
-    with st.container(border=True):
-        question=st.chat_input('例如：成本缺失集中在哪些 SKU？有多少条记录同时命中多个规则？',key=namespace+'_question',disabled=not ready or stale)
+    evidence_label = '查看回答依据' if side_panel else '查看巡查问答依据'
+    if side_panel and not chat and ready and not stale:
+        st.write('例如，哪些 SKU 的成本缺失最集中？')
+    messages=st.container(height=360,autoscroll=True,border=False) if side_panel else st.container()
+    placeholder='输入与本次查询有关的问题' if side_panel else '例如：成本缺失集中在哪些 SKU？有多少条记录同时命中多个规则？'
+    if side_panel:
+        question=st.chat_input(placeholder,key=namespace+'_question',disabled=not ready or stale)
+    else:
+        with st.container(border=True):
+            question=st.chat_input(placeholder,key=namespace+'_question',disabled=not ready or stale)
+    with messages:
+        for item in chat:
+            with st.chat_message(item['role']):
+                st.markdown(item['content'])
+                if item.get('evidence'):
+                    with st.expander(evidence_label):st.json(public_evidence(item['evidence']))
     if question:
-        with st.chat_message('user'):st.markdown(question)
-        try:
-            with st.chat_message('assistant'):
-                with st.spinner('分析本次巡查的源数据…'):
-                    reply=profit_analysis.answer(snapshot,question,chat)
-                remember_ai_outcome('succeeded')
-                st.markdown(reply['content'])
-                with st.expander('查看巡查问答依据'):st.json(public_evidence(reply['evidence']))
-            chat.extend([{'role':'user','content':question},{'role':'assistant',**reply}])
-        except Exception as exc:_err(exc)
+        with messages:
+            with st.chat_message('user'):st.markdown(question)
+            try:
+                with st.chat_message('assistant'):
+                    with st.spinner('正在分析筛选后的源数据…'):
+                        reply=profit_analysis.answer(snapshot,question,chat)
+                    remember_ai_outcome('succeeded')
+                    st.markdown(reply['content'])
+                    with st.expander(evidence_label):st.json(public_evidence(reply['evidence']))
+                chat.extend([{'role':'user','content':question},{'role':'assistant',**reply}])
+            except Exception as exc:_err(exc)
 
 
 def overview(store, mode):
@@ -276,8 +292,24 @@ def business_filters(mode,start,end,parsed,namespace="query",windows=None):
 
 
 def queries(mode):
-    st.header('业务问题定位')
-    show_query_scope(mode)
+    title, scope = st.columns([3,1],vertical_alignment='center')
+    title.header('业务问题定位')
+    with scope:
+        show_query_scope(mode)
+    cached=st.session_state.get('result')
+    has_result=bool(cached and cached[0]==mode)
+    conditions=st.expander('修改查询条件') if has_result else st.container(border=True,key='query-setup')
+    with conditions:
+        if not has_result:
+            st.write('输入业务问题生成查询草稿，或直接选日期和筛选条件。')
+        question, parsed = _prepare_query(mode)
+        result_scope, desired_signature = _query_form(mode,question,parsed)
+    cached=st.session_state.get('result')
+    if cached and cached[0]==mode:
+        _show_query_result(mode,cached[1],result_scope,desired_signature)
+
+
+def _prepare_query(mode):
     if 'question' not in st.session_state:
         st.session_state['question']=st.session_state.get('query_question_buffer','')
     text=st.text_area('业务问题',placeholder='查昨天 SKU DEMO-COST 的产品成本缺失数据' if mode=='demo' else '查昨天有广告支出但没有销售的产品',key='question')
@@ -286,14 +318,19 @@ def queries(mode):
     draft_key = ('parsed_query_text', question, mode)
     if st.button('解析为查询草稿') and question:
         try:
-            parsed=parse_business_description(question)
+            with st.spinner('正在解析业务问题…'):
+                parsed=parse_business_description(question)
             st.session_state['parsed_query']=(draft_key,parsed)
             remember_ai_outcome(parsed.get('ai_status'), parsed.get('ai_error_code'))
         except Exception as exc:_err(exc)
     cached_draft=st.session_state.get('parsed_query')
     parsed=cached_draft[1] if isinstance(cached_draft,tuple) and cached_draft[0]==draft_key else {}
     if question and not parsed:
-        st.info('业务问题已更新，请先解析为查询草稿。也可清空问题后手动设置查询条件。')
+        st.info('先解析业务问题，再核对查询条件。手动查询时请清空问题。')
+    return question,parsed
+
+
+def _query_form(mode, question, parsed):
     import hashlib
     form_id=mode+hashlib.sha256(question.encode()).hexdigest()[:12]+hashlib.sha256(
         json.dumps(parsed,sort_keys=True,default=str).encode()).hexdigest()[:12]
@@ -302,7 +339,9 @@ def queries(mode):
             for warning in parsed.get('warnings',[]):
                 st.warning(warning)
             st.caption('以下为本地规则解析草稿；parsed=true 仅表示识别到了日期范围，不表示 AI 调用成功或所有条件都已识别。')
-        with st.expander('查看解析结果与未识别条件',expanded=bool(parsed.get('missing_required_fields') or parsed.get('unresolved_terms'))): st.json(parsed)
+        field_gaps = parsed.get('missing_required_fields') or parsed.get('unresolved_terms')
+        with st.expander('查看解析结果与未识别条件',expanded=bool(field_gaps)):
+            st.json(parsed)
     def parsed_date(name,fallback):
         try:return date.fromisoformat(parsed.get(name,''))
         except (ValueError,TypeError):return fallback
@@ -331,55 +370,67 @@ def queries(mode):
             st.session_state['result']=(mode,result)
             st.session_state['query_result_scope']=(form_id,scope_key)
             st.session_state['query_scan_failed']=False
+            st.rerun()
         except Exception as exc:
             st.session_state['query_scan_failed']=True
             _err(exc)
-    cached=st.session_state.get('result')
-    if cached and cached[0]==mode:
-        result=cached[1]
-        st.divider()
-        is_prior = st.session_state.get('query_scan_failed') or st.session_state.get('query_result_scope') != (form_id,scope_key)
-        st.markdown('**上次成功的查询结果**' if is_prior else '**查询结果**')
-        st.caption(f"实际范围 {result['evidence']['start']} — {result['evidence']['end']} · {result['evidence']['row_count']} 条来源记录 · {result['evidence']['currency']}")
-        st.dataframe(result['aggregate'].rename(columns=FIELD_LABELS),width='stretch',hide_index=True)
-        _csv('下载聚合结果',result['aggregate'],'profit-summary.csv')
-        if result['evidence'].get('unknown_rule_inputs'):
-            st.warning('部分规则所需字段缺失，本次不能确认这些规则通过。请查看查询凭据中的 unknown_rule_inputs。')
-        if reason := result['evidence'].get('ad_scope_limit'):
-            st.info(reason+' 广告费及含广告利润显示为空。')
-        if skipped := result['evidence'].get('not_applicable_rules'):
-            st.caption('本次不适用的规则 · '+'、'.join(RULE_LABELS_EN[r] for r in skipped))
-        if not result['evidence']['row_count']: st.info('此范围没有查到符合筛选条件的记录。')
-        elif not result['evidence']['query']['anomaly_rules']: st.info('本次只查询数据。')
-        elif set(result['evidence']['query']['anomaly_rules'])==set(result['evidence'].get('not_applicable_rules',[])):
-            st.info('本次所选规则均不适用。')
-        elif result['anomalies'].empty: st.info('本次没有命中已执行的规则。')
-        else:
-            st.markdown('**规则候选汇总**')
-            summary=summarize_findings(result['anomalies'],result['evidence']['query']['aggregation_dimensions'])
-            st.dataframe(finding_display(summary),width='stretch',hide_index=True)
-            _csv('下载异常汇总',summary,'profit-findings-summary.csv')
+    try:
+        desired=AnomalyQueryRequest(start_date=start,end_date=end,aggregation_dimensions=dims,anomaly_rules=rules,**filters)
+        desired_signature=json.dumps(desired.model_dump(mode='json'),sort_keys=True) if accepted else 'unconfirmed'
+    except ValueError:
+        desired_signature='invalid'
+    return (form_id,scope_key),desired_signature
+
+
+def _show_query_result(mode, result, result_scope, desired_signature):
+    import hashlib
+    from bi_check_agent.profit_analysis import scan_snapshot
+
+    is_prior = st.session_state.get('query_scan_failed') or st.session_state.get('query_result_scope') != result_scope
+    if is_prior:
+        st.warning('查询条件已变化或重查未完成。请重新执行查询后再继续提问。')
+    st.markdown('**上次成功的查询结果**' if is_prior else '**查询结果**')
+    query_id=hashlib.sha256(json.dumps(result['evidence'],sort_keys=True,default=str).encode()).hexdigest()
+    summary=summarize_findings(result['anomalies'],result['evidence']['query']['aggregation_dimensions'])
+    record={'id':query_id,'evidence':result['evidence'],'summary':records(summary)}
+    previous_snapshot=st.session_state.get('query_scan_snapshot',{})
+    if previous_snapshot.get('id')!=query_id:
+        saved_request=AnomalyQueryRequest.model_validate(result['evidence']['query'])
+        st.session_state['query_scan_snapshot']=scan_snapshot(record,saved_request,result)
+        st.session_state['query_scan_signature']=json.dumps(saved_request.model_dump(mode='json'),sort_keys=True)
+        st.session_state['query_scan_chat']=[]
+    with st.container(key='analysis-workspace'):
+        results, follow_up = st.columns([5,3],gap='medium')
+        with results:
+            _query_result_tables(result,summary)
+        with follow_up, st.container(border=True,key='analysis-follow-up'):
+            scan_questions(record,mode,'unconfirmed' if is_prior else desired_signature,namespace='query_scan',
+                title='追问本次查询',side_panel=True)
+
+
+def _query_result_tables(result, summary):
+    st.caption(f"实际范围 {result['evidence']['start']} — {result['evidence']['end']} · {result['evidence']['row_count']} 条来源记录 · {result['evidence']['currency']}")
+    st.dataframe(result['aggregate'].rename(columns=FIELD_LABELS),width='stretch',hide_index=True)
+    _csv('下载聚合结果',result['aggregate'],'profit-summary.csv')
+    if result['evidence'].get('unknown_rule_inputs'):
+        st.warning('部分规则所需字段缺失，本次不能确认这些规则通过。请查看查询凭据中的 unknown_rule_inputs。')
+    if reason := result['evidence'].get('ad_scope_limit'):
+        st.info(reason+' 广告费及含广告利润显示为空。')
+    if skipped := result['evidence'].get('not_applicable_rules'):
+        st.caption('本次不适用的规则 · '+'、'.join(RULE_LABELS_EN[r] for r in skipped))
+    if not result['evidence']['row_count']: st.info('此范围没有查到符合筛选条件的记录。')
+    elif not result['evidence']['query']['anomaly_rules']: st.info('本次只查询数据。')
+    elif set(result['evidence']['query']['anomaly_rules'])==set(result['evidence'].get('not_applicable_rules',[])):
+        st.info('本次所选规则均不适用。')
+    elif result['anomalies'].empty: st.info('本次没有命中已执行的规则。')
+    else:
+        st.markdown('**规则候选汇总**')
+        st.dataframe(finding_display(summary),width='stretch',hide_index=True)
+        _csv('下载异常汇总',summary,'profit-findings-summary.csv')
+    with st.expander('核查与查询凭据'):
         diagnostic_results(result['evidence'],'query')
         with st.expander('查询凭据'):
             st.json(result['evidence'])
-        # Existing query sessions already retain source rows, so enable chat
-        # without forcing an additional database read.
-        import hashlib
-        from bi_check_agent.profit_analysis import scan_snapshot
-        query_id=hashlib.sha256(json.dumps(result['evidence'],sort_keys=True,default=str).encode()).hexdigest()
-        summary=summarize_findings(result['anomalies'],result['evidence']['query']['aggregation_dimensions'])
-        record={'id':query_id,'evidence':result['evidence'],'summary':records(summary)}
-        previous_snapshot=st.session_state.get('query_scan_snapshot',{})
-        if previous_snapshot.get('id')!=query_id:
-            saved_request=AnomalyQueryRequest.model_validate(result['evidence']['query'])
-            st.session_state['query_scan_snapshot']=scan_snapshot(record,saved_request,result)
-            st.session_state['query_scan_signature']=json.dumps(saved_request.model_dump(mode='json'),sort_keys=True)
-            st.session_state['query_scan_chat']=[]
-        try:
-            desired=AnomalyQueryRequest(start_date=start,end_date=end,aggregation_dimensions=dims,anomaly_rules=rules,**filters)
-            desired_signature=json.dumps(desired.model_dump(mode='json'),sort_keys=True) if accepted and not is_prior else 'unconfirmed'
-        except ValueError: desired_signature='invalid'
-        scan_questions(record,mode,desired_signature,namespace='query_scan',title='就本次查询与检查继续提问')
 
 
 
@@ -518,6 +569,8 @@ def main():
     .st-key-patrol-summary .patrol-jump:hover {border-color:var(--primary-color)}
     .st-key-patrol-evidence {border-left:3px solid #527b85;min-height:8rem}
     .st-key-patrol-evidence [data-testid="stText"] * {overflow-wrap:anywhere;white-space:pre-wrap}
+    .st-key-analysis-follow-up {background:var(--background-color);border-top:3px solid #527b85}
+    .st-key-query-setup, .st-key-profit-setup {background:var(--background-color)}
     #patrol-issues {scroll-margin-top:4rem}
     </style>""",unsafe_allow_html=True)
     modes = {'demo':'演示数据','live_test':'真实数据测试（只读）','live':'正式巡查数据（只读）'}
