@@ -66,26 +66,41 @@ WITH result_groups AS MATERIALIZED (
         order_line_id bigint,order_name text,market_place text,store text,sku text,ir text,
         date_order timestamp,source_cost double precision,source_sales double precision,
         source_units double precision,source_hardware_cost double precision,source_removed_hardware double precision)
+), source_context AS MATERIALIZED (
+    SELECT sl.id AS order_line_id,sl.product_id,sl.order_id AS raw_order_id,
+           sl.product_cost_unit AS raw_cost,so.create_date AS created_at,so.name AS order_number,
+           so.state AS order_state,so.walmart_status,so.is_amazon_canceled,
+           so.amz_fulfullment_order_status,so.cwzy_ss_order_status,sl.qty_delivered
+    FROM (SELECT DISTINCT order_line_id FROM direct_source) ids
+    JOIN public.sale_order_line sl ON sl.id=ids.order_line_id
+    JOIN public.sale_order so ON so.id=sl.order_id
+), source_products AS MATERIALIZED (
+    SELECT DISTINCT raw_order_id,product_id FROM source_context
+), outbound AS (
+    SELECT h.order_id,h.product_id,MAX(h.scan_time) AS last_scan_at,COUNT(*) AS positive_scan_records
+    FROM source_products p
+    JOIN public.order_outbound_history h ON h.order_id=p.raw_order_id AND h.product_id=p.product_id
+    WHERE h.scan_qty>0
+    GROUP BY h.order_id,h.product_id
+), matches AS (
+    SELECT x.order_id,x.product_id,COUNT(*) AS line_matches
+    FROM source_products p
+    JOIN public.sale_order_line x ON x.order_id=p.raw_order_id AND x.product_id=p.product_id
+    GROUP BY x.order_id,x.product_id
 )
 SELECT p.order_line_id,p.order_name AS order_id,p.market_place,p.store,p.sku,p.ir,p.date_order,
        p.source_cost,p.source_sales,p.source_units,p.source_hardware_cost,p.source_removed_hardware,
-       sl.product_cost_unit AS raw_cost,sl.order_id AS raw_order_id,sl.product_id,so.create_date AS created_at,so.name AS order_number,
-       so.state AS order_state,so.walmart_status,so.is_amazon_canceled,
-       so.amz_fulfullment_order_status,so.cwzy_ss_order_status,sl.qty_delivered,
-       outbound.last_scan_at,outbound.positive_scan_records, matches.line_matches,
+       sc.raw_cost,sc.raw_order_id,sc.product_id,sc.created_at,sc.order_number,
+       sc.order_state,sc.walmart_status,sc.is_amazon_canceled,
+       sc.amz_fulfullment_order_status,sc.cwzy_ss_order_status,sc.qty_delivered,
+       outbound.last_scan_at,COALESCE(outbound.positive_scan_records,0) AS positive_scan_records,
+       COALESCE(matches.line_matches,0) AS line_matches,
        COALESCE(mv.result_matches,0) AS result_matches,mv.result_cost,mv.result_sales,mv.result_units,
        mv.result_hardware_cost,mv.result_removed_hardware
 FROM direct_source p
-JOIN public.sale_order_line sl ON sl.id=p.order_line_id
-JOIN public.sale_order so ON so.id=sl.order_id
-LEFT JOIN LATERAL (
-    SELECT MAX(h.scan_time) AS last_scan_at, COUNT(*) AS positive_scan_records FROM public.order_outbound_history h
-    WHERE h.order_id=sl.order_id AND h.product_id=sl.product_id AND h.scan_qty>0
-) outbound ON TRUE
-LEFT JOIN LATERAL (
-    SELECT COUNT(*) AS line_matches FROM public.sale_order_line x
-    WHERE x.order_id=sl.order_id AND x.product_id=sl.product_id
-) matches ON TRUE
+JOIN source_context sc ON sc.order_line_id=p.order_line_id
+LEFT JOIN outbound ON outbound.order_id=sc.raw_order_id AND outbound.product_id=sc.product_id
+LEFT JOIN matches ON matches.order_id=sc.raw_order_id AND matches.product_id=sc.product_id
 LEFT JOIN result_groups mv ON mv.order_name=p.order_name AND mv.date_order=p.date_order
   AND mv.market_place IS NOT DISTINCT FROM p.market_place
   AND mv.store IS NOT DISTINCT FROM p.store AND mv.sku IS NOT DISTINCT FROM p.sku
@@ -116,7 +131,7 @@ def _source_batch(sql, params, placeholders, source_view, sales_fields, query_fn
         return direct
     if not set(DIRECT_COLUMNS)<=set(direct.columns):
         raise ValueError('直接来源缺少核查字段')
-    # Separate connection/planning from the slow view expansion. Preserve PostgreSQL
+    # Separate statement planning from the slow view expansion. Preserve PostgreSQL
     # microseconds and decimal precision across the bounded in-memory handoff.
     records = [{key:(None if pd.isna(row[key]) else row[key]) for key in DIRECT_COLUMNS}
                for row in direct.to_dict('records')]
@@ -151,7 +166,7 @@ def fetch_source(rows, request, query_fn):
         placeholders = ','.join(':'+k for k in params if k.startswith('o'))
         sql=SOURCE_SQL.format(placeholders=placeholders,source_view=source_view,sales_fields=sales_fields)
         try:
-            with db.source_timezone(), db.statement_deadline(min(45,max(1,deadline-monotonic()))):
+            with db.source_timezone(), db.statement_deadline(min(60,max(1,deadline-monotonic()))), db.read_snapshot():
                 frame = _source_batch(sql,params,placeholders,source_view,sales_fields,query_fn,cap)
         except db.QueryTimeout:
             if len(batch)>1:

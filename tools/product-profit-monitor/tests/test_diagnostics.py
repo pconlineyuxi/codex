@@ -64,7 +64,7 @@ def test_mixed_missing_duplicate_unknown_and_no_raw_exports():
     frame=rows()
     hits=core.detect_anomalies(frame,request().anomaly_rules)
     def run(sql,params):
-        if 'LATERAL' in sql: return pd.DataFrame([source(),source()])
+        if 'source_context AS MATERIALIZED' in sql: return pd.DataFrame([source(),source()])
         return direct_rows(source(),source())
     report=d.build(frame,hits,request(),'live_test',run,NOW)
     assert all(i['assessment']=='unknown' for i in report['assessments'])
@@ -99,11 +99,22 @@ def test_source_timeout_splits_and_keeps_successful_evidence():
         if len(names)>1 or names=={'UNREADABLE'}:
             raise QueryTimeout('timed out')
         row=source(order_id=next(iter(names)))
-        return pd.DataFrame([row]) if 'LATERAL' in sql else direct_rows(row)
+        return pd.DataFrame([row]) if 'source_context AS MATERIALIZED' in sql else direct_rows(row)
     req=request().model_copy(update={'anomaly_rules':['zero_sales_with_units']})
     frame=d.fetch_source(pd.DataFrame({'order_id':['READABLE','UNREADABLE']}),req,query)
     assert seen[0]=={'READABLE','UNREADABLE'}
     assert frame.order_id.tolist()==['READABLE'] and frame.attrs['failed_batches']==1
+
+
+def test_two_stage_evidence_reads_use_the_same_read_snapshot():
+    from bi_check_agent import db
+    contexts=[]
+    def select(sql,params):
+        contexts.append(db._read_snapshot.get())
+        return pd.DataFrame([source()]) if 'source_context AS MATERIALIZED' in sql else direct_rows(source())
+    d.fetch_source(rows(),request(),select)
+    assert contexts[0] is not None and contexts[0] is contexts[1]
+    assert db._read_snapshot.get() is None
 
 
 def test_equivalent_source_times_match_across_timezone_representations():
@@ -114,7 +125,7 @@ def test_equivalent_source_times_match_across_timezone_representations():
 def test_service_codex_and_worker_use_identical_assessment(monkeypatch):
     frame=rows()
     def run(sql,params):
-        if 'LATERAL' in sql: return pd.DataFrame([source(raw_cost=None)])
+        if 'source_context AS MATERIALIZED' in sql: return pd.DataFrame([source(raw_cost=None)])
         if 'FROM bi.ba_order_line_info p' in sql: return direct_rows(source())
         return frame.copy()
     monkeypatch.setattr(service.db,'run_query',run)
@@ -134,7 +145,7 @@ def test_service_codex_and_worker_use_identical_assessment(monkeypatch):
 
 def test_waiting_records_do_not_create_formal_findings(monkeypatch):
     frame=rows()
-    monkeypatch.setattr(service.db,'run_query',lambda sql,params:pd.DataFrame([source(last_scan_at=None)]) if 'LATERAL' in sql else frame.copy())
+    monkeypatch.setattr(service.db,'run_query',lambda sql,params:pd.DataFrame([source(last_scan_at=None)]) if 'source_context AS MATERIALIZED' in sql else frame.copy())
     result=service.query(request(),'live_test')
     monkeypatch.setattr(service,'query',lambda *a,**kw:result)
     evaluated=service.evaluate_plan({'mode':'demo','rules':request().anomaly_rules},'2026-10-20','2026-10-21')
@@ -191,11 +202,11 @@ def test_readonly_lookup_uses_actual_product_id_and_fixed_exclusions():
     calls=[]
     def read(sql,params):
         calls.append((sql,params))
-        return pd.DataFrame([source()]) if 'LATERAL' in sql else direct_rows(source())
+        return pd.DataFrame([source()]) if 'source_context AS MATERIALIZED' in sql else direct_rows(source())
     d.fetch_source(rows(),request(),read)
     direct,_=calls[0]
     sql,params=calls[1]
-    assert 'h.product_id=sl.product_id' in sql
+    assert 'h.product_id=p.product_id' in sql
     assert 'p.order_name IN (:o0)' in direct and 'source_rows' in params
     assert core.FIXED_MAIN_IR_SQL in direct
     assert 'PROMOTION DISCOUNT' in sql and 'm.main_ir NOT IN' in sql
@@ -220,7 +231,7 @@ def test_group_evidence_keeps_range_not_first_line_value():
     a=source(source_cost=50.,raw_cost=50.)
     b=source(source_cost=70.,raw_cost=70.,order_id='OTHER')
     def read(sql,params):
-        return pd.DataFrame([a,b]) if 'LATERAL' in sql else direct_rows(a,b)
+        return pd.DataFrame([a,b]) if 'source_context AS MATERIALIZED' in sql else direct_rows(a,b)
     report=d.build(frame,core.detect_anomalies(frame,request().anomaly_rules),request(),'live_test',read,NOW)
     assert report['summary']['verified_difference']==2
     for item in report['assessments']:
@@ -267,7 +278,7 @@ def test_waiting_guard_preserves_database_timestamp_precision(monkeypatch):
     frame['date_order']=pd.to_datetime(frame.date_order)+pd.Timedelta(microseconds=123)
     src=source(last_scan_at=None,date_order=frame.iloc[0]['date_order'])
     def read(sql,params):
-        if 'LATERAL' in sql:
+        if 'source_context AS MATERIALIZED' in sql:
             assert '00:00:00.000123' in params['source_rows']
             return pd.DataFrame([src])
         if 'FROM bi.ba_order_line_info p' in sql:
@@ -316,7 +327,7 @@ def test_cost_source_survives_failed_sales_probe():
     def query(sql, _):
         if 'bi.ba_profit_order_line_info p' in sql:
             raise RuntimeError('disconnected')
-        return pd.DataFrame([source(raw_cost=None)]) if 'LATERAL' in sql else direct_rows(source())
+        return pd.DataFrame([source(raw_cost=None)]) if 'source_context AS MATERIALIZED' in sql else direct_rows(source())
     result = d.build(frame,core.detect_anomalies(frame,req.anomaly_rules),req,'live_test',query,NOW)
     assert result['source_status']=='incomplete' and result['failed_cohorts']==['sales']
     assert {i['rule']:i['reason_code'] for i in result['assessments']}=={
